@@ -943,7 +943,14 @@ int main(int argc, char** argv) {
 
     std::atomic<bool> stopping{false};
     std::mutex threads_mutex;
-    std::vector<std::thread> threads;
+    // A session thread marks itself finished as its last act, so the accept
+    // loop joins and drops it: the connection limit bounds the sessions that
+    // are live now, not every session the coordinator has ever served.
+    struct SessionThread {
+        std::thread thread;
+        std::shared_ptr<std::atomic<bool>> finished;
+    };
+    std::vector<SessionThread> threads;
 
     // Live session sockets. Shutdown must be able to unblock a session that
     // is idle in a receive, otherwise joining the session threads would wait
@@ -966,13 +973,29 @@ int main(int argc, char** argv) {
         TcpSocket socket = std::move(accepted.value());
         {
             std::lock_guard<std::mutex> lock(threads_mutex);
+            for (auto it = threads.begin(); it != threads.end();) {
+                if (it->finished->load()) {
+                    if (it->thread.joinable()) {
+                        it->thread.join();
+                    }
+                    it = threads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             if (threads.size() >= options.max_connections) {
                 std::fprintf(stderr, "connection limit reached; refusing a session\n");
                 continue;
             }
-            threads.emplace_back([socket = std::move(socket), &governor, &stopping,
+            auto finished = std::make_shared<std::atomic<bool>>(false);
+            threads.push_back(SessionThread{std::thread([socket = std::move(socket), &governor, &stopping,
                                   &sessions, &sessions_mutex,
-                                  state_path = options.state_path]() mutable {
+                                  state_path = options.state_path, finished]() mutable {
+                struct MarkFinished {
+                    std::shared_ptr<std::atomic<bool>> flag;
+                    ~MarkFinished() { flag->store(true); }
+                };
+                const MarkFinished mark{finished};
                 CoordinatorSession session(*governor, state_path);
                 // The registry entry is released on every exit path,
                 // including every early return, so a retired session can
@@ -1189,7 +1212,7 @@ int main(int argc, char** argv) {
                     }
                     (void)send_end(socket);
                 }
-            });
+            }), finished});
         }
     }
 
@@ -1197,9 +1220,9 @@ int main(int argc, char** argv) {
     interrupt_sessions();
     {
         std::lock_guard<std::mutex> lock(threads_mutex);
-        for (auto& thread : threads) {
-            if (thread.joinable()) {
-                thread.join();
+        for (auto& entry : threads) {
+            if (entry.thread.joinable()) {
+                entry.thread.join();
             }
         }
         threads.clear();

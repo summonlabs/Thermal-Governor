@@ -539,3 +539,57 @@ TG_CASE(multiprocess, malformed_frames_do_not_kill_the_coordinator) {
     coordinator.process.close();
     tg::remove_file(coordinator.state_path);
 }
+
+TG_CASE(multiprocess, sessions_beyond_the_connection_limit_are_served) {
+    CoordinatorHandle coordinator;
+    coordinator.state_path = tg::unique_temp_path("tg-mp-sessions");
+    tg::remove_file(coordinator.state_path);
+    TG_PHASE("COORDINATOR_START");
+    TG_CHECK(start_coordinator(coordinator));
+
+    TG_PHASE("SEQUENTIAL_SESSIONS");
+    // The connection limit bounds concurrent sessions. Each command below is
+    // its own finished session, so far more of them than the limit (64) must
+    // all be served over the coordinator's lifetime.
+    int served = 0;
+    for (int attempt = 0; attempt < 80; ++attempt) {
+        auto status = run_command(coordinator.port, "status");
+        if (status.has_value() && status.value().status.ok()) {
+            ++served;
+        }
+    }
+    TG_CHECK_EQ(served, 80);
+
+    TG_PHASE("SHUTDOWN");
+    (void)run_command(coordinator.port, "shutdown");
+    std::uint32_t exit_code = 0;
+    TG_CHECK(coordinator.process.wait(exit_code));
+    TG_CHECK_EQ(exit_code, 0U);
+    coordinator.process.close();
+    tg::remove_file(coordinator.state_path);
+}
+
+TG_CASE(multiprocess, shutdown_does_not_wait_for_an_idle_session) {
+    CoordinatorHandle coordinator;
+    coordinator.state_path = tg::unique_temp_path("tg-mp-idle");
+    tg::remove_file(coordinator.state_path);
+    TG_PHASE("COORDINATOR_START");
+    TG_CHECK(start_coordinator(coordinator));
+
+    TG_PHASE("IDLE_SESSION");
+    // A client that connected and then went quiet: its session thread waits in
+    // a receive. Shutdown must not depend on this client sending anything.
+    auto idle = TcpSocket::connect_to("127.0.0.1", coordinator.port);
+    TG_CHECK(idle.has_value());
+    auto status = run_command(coordinator.port, "status");
+    TG_CHECK(status.has_value());
+
+    TG_PHASE("SHUTDOWN");
+    (void)run_command(coordinator.port, "shutdown");
+    std::uint32_t exit_code = 0;
+    TG_CHECK(coordinator.process.wait(exit_code));
+    TG_CHECK_EQ(exit_code, 0U);
+    coordinator.process.close();
+    idle.value().close();
+    tg::remove_file(coordinator.state_path);
+}

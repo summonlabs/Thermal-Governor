@@ -285,6 +285,9 @@ void TcpSocket::shutdown_both() noexcept {
     }
 #ifdef _WIN32
     ::shutdown(to_native(handle_), SD_BOTH);
+    // shutdown() does not wake a recv() another thread is already blocked in
+    // on Windows; cancelling the socket's pending I/O does.
+    ::CancelIoEx(reinterpret_cast<HANDLE>(to_native(handle_)), nullptr);
 #else
     ::shutdown(to_native(handle_), SHUT_RDWR);
 #endif
@@ -350,9 +353,17 @@ Result<TcpListener> TcpListener::bind_loopback(std::uint16_t port, int backlog) 
         return last_socket_error("listener socket creation failed");
     }
 
+#ifdef _WIN32
+    // SO_REUSEADDR on Windows lets a second socket bind a port that is still
+    // listening; exclusive use makes the second bind fail instead.
+    const int exclusive = 1;
+    ::setsockopt(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive),
+                 sizeof(exclusive));
+#else
     const int reuse = 1;
     ::setsockopt(socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
                  sizeof(reuse));
+#endif
 
     sockaddr_in address{};
     address.sin_family = AF_INET;

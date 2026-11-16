@@ -579,3 +579,13 @@ TG_CASE(transport, accept_one_honours_the_cooperative_stop_flag) {
     TG_ERROR_CODE(listener.accept_one(), ThermalErrorCode::TRANSPORT_CLOSED);
     TG_ERROR_CODE(listener.accept_one(&stop_late), ThermalErrorCode::TRANSPORT_CLOSED);
 }
+
+TG_CASE(transport, a_second_listener_cannot_take_a_listening_port) {
+    auto first = thermal_governor::TcpListener::bind_loopback(0);
+    TG_CHECK(first.has_value());
+    const std::uint16_t port = first.value().bound_port();
+    TG_CHECK(port != 0);
+    // Two coordinators must never share one listening port.
+    auto second = thermal_governor::TcpListener::bind_loopback(port);
+    TG_CHECK(!second.has_value());
+}
