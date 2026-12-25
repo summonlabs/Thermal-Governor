@@ -122,6 +122,11 @@ target_compile_definitions(ThermalGovernor
         NOMINMAX
 )
 
+# The runtime locks mutexes and is used from several threads, so whoever links
+# it needs the thread library as well.
+find_package(Threads REQUIRED)
+target_link_libraries(ThermalGovernor PUBLIC Threads::Threads)
+
 if(MSVC)
     target_compile_options(ThermalGovernor PRIVATE /bigobj)
 endif()

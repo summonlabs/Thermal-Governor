@@ -15,6 +15,7 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -433,6 +434,17 @@ Result<TcpSocket> TcpListener::accept_one(const std::atomic<bool>* stop_flag) {
         NativeSocket accepted =
             ::accept(to_native(handle_), reinterpret_cast<sockaddr*>(&peer), &peer_length);
         if (accepted == kInvalid) {
+#ifdef _WIN32
+            // A client that gave up before it was accepted is no failure of
+            // the listener.
+            if (::WSAGetLastError() == WSAECONNRESET) {
+                continue;
+            }
+#else
+            if (errno == ECONNABORTED || errno == EINTR) {
+                continue;
+            }
+#endif
             return last_socket_error("listener accept failed");
         }
         // Adopting a connected handle must take its own reference to the

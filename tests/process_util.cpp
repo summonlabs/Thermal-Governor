@@ -22,6 +22,15 @@ namespace {
 
 std::atomic<std::uint64_t> g_counter{0};
 
+/// Keeps the names of two runs apart, also when they run side by side.
+[[nodiscard]] std::uint64_t own_process_id() {
+#ifdef _WIN32
+    return static_cast<std::uint64_t>(::GetCurrentProcessId());
+#else
+    return static_cast<std::uint64_t>(::getpid());
+#endif
+}
+
 #ifdef _WIN32
 [[nodiscard]] std::wstring to_wide(const std::string& text) {
     if (text.empty()) {
@@ -222,7 +231,7 @@ std::string unique_temp_path(const std::string& stem) {
 #endif
     const std::uint64_t counter = ++g_counter;
     std::ostringstream name;
-    name << stem << "-" << counter << "-" << reinterpret_cast<std::uintptr_t>(&g_counter)
+    name << stem << "-" << counter << "-" << own_process_id()
          << ".tmp";
     return (base / name.str()).string();
 }
@@ -238,7 +247,7 @@ std::string unique_temp_directory(const std::string& stem) {
 #endif
     const std::uint64_t counter = ++g_counter;
     std::ostringstream name;
-    name << stem << "-" << counter << "-" << reinterpret_cast<std::uintptr_t>(&g_counter);
+    name << stem << "-" << counter << "-" << own_process_id();
     std::filesystem::path path = base / name.str();
     std::error_code error;
     std::filesystem::create_directories(path, error);

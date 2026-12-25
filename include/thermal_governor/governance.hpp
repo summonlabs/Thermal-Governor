@@ -43,6 +43,8 @@ struct EvidenceReceipt {
     bool accepted = false;
     /// Domains whose evaluated state was recomputed as a result.
     std::vector<ThermalDomainId> affected_domains;
+    /// True while the history holds state transitions that no save covers yet.
+    bool history_unsaved = false;
 };
 
 /// Acknowledgement reported by a worker or enforcement backend.
@@ -193,6 +195,8 @@ public:
 
     // --- Durability -------------------------------------------------------
     [[nodiscard]] Status persist();
+    /// Restore the durable file, advance the persisted epoch and save it again
+    /// before returning, so the new epoch is durable before it is used.
     [[nodiscard]] Status load_durable();
     [[nodiscard]] const std::string& durable_path() const noexcept;
 
@@ -210,6 +214,7 @@ private:
     std::unique_ptr<Impl> impl_;
 
     [[nodiscard]] Result<EvidenceReceipt> publish_impl(const ThermalEvidence& evidence);
+    [[nodiscard]] Status restore_durable(const DurableState& durable);
 };
 
 }  // namespace thermal_governor

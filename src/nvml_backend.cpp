@@ -32,7 +32,6 @@ constexpr int kThresholdShutdown = 0;
 constexpr int kThresholdSlowdown = 1;
 constexpr int kThresholdGpuMax = 3;
 constexpr int kClockGraphics = 0;
-constexpr int kClockSm = 1;
 
 #pragma pack(push, 1)
 struct NvmlPciInfo {
@@ -57,7 +56,7 @@ void close_library(LibraryHandle handle) {
 }
 template <class Fn>
 Fn resolve(LibraryHandle handle, const char* name) {
-    return reinterpret_cast<Fn>(::GetProcAddress(handle, name));
+    return reinterpret_cast<Fn>(reinterpret_cast<void*>(::GetProcAddress(handle, name)));
 }
 constexpr const char* kNvmlLibraryName = "nvml.dll";
 #else

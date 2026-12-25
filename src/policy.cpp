@@ -8,6 +8,7 @@
 #include "thermal_governor/decision.hpp"
 
 #include <algorithm>
+#include <cmath>
 
 namespace thermal_governor {
 namespace {
@@ -53,6 +54,14 @@ Status validate_policy(const ThermalPolicy& policy) {
     if (!thresholds.warning.is_valid() || !thresholds.derating.is_valid() ||
         !thresholds.critical.is_valid() || !thresholds.recovery.is_valid()) {
         return invalid("threshold values outside the representable range");
+    }
+    for (const TemperatureDelta delta :
+         {thresholds.near_limit_band, policy.margins.policy_safety_margin,
+          policy.margins.uncertainty_margin, policy.margins.recovery_margin,
+          policy.verification.improvement_epsilon, policy.admission.min_effective_headroom}) {
+        if (!std::isfinite(delta.value())) {
+            return invalid("policy margins must be finite");
+        }
     }
     if (!(thresholds.warning.value() < thresholds.derating.value())) {
         return invalid("warning threshold must be strictly below the derating threshold");
@@ -139,6 +148,9 @@ Status validate_policy(const ThermalPolicy& policy) {
             return invalid("duplicate workload thermal profile restriction");
         }
         seen.push_back(restriction.profile);
+        if (!std::isfinite(restriction.extra_headroom_demand.value())) {
+            return invalid("workload extra headroom demand must be finite");
+        }
         if (restriction.extra_headroom_demand.value() < 0.0) {
             return invalid("workload extra headroom demand cannot be negative");
         }

@@ -59,6 +59,8 @@ struct EvaluationInput {
     ThermalPolicy policy;
     ThermalState previous_state = ThermalState::UNKNOWN;
     DeratingLevel previous_derating = DeratingLevel::UNKNOWN;
+    /// Previous state of the domain without the pressure of its neighbours.
+    ThermalState previous_own_state = ThermalState::UNKNOWN;
 
     const ThermalEvidence* evidence = nullptr;
     FreshnessState freshness = FreshnessState::UNKNOWN;
@@ -85,9 +87,12 @@ struct ThermalEvaluation {
     ThermalDomainGeneration domain_generation{};
 
     ThermalState state = ThermalState::UNKNOWN;
+    /// The state the domain has through its own evidence and hysteresis. This
+    /// is what it presses on its neighbours with; pressure it receives itself
+    /// is not handed on.
+    ThermalState own_state = ThermalState::UNKNOWN;
     DeratingLevel derating = DeratingLevel::UNKNOWN;
     ThermalDecision decision = ThermalDecision::UNKNOWN;
-
     HeadroomBreakdown headroom;
     ThrottleClass throttle_class = ThrottleClass::THROTTLE_UNKNOWN;
     Provenance provenance = Provenance::UNKNOWN;

@@ -154,6 +154,8 @@ public:
 
     CapabilityGeneration generation{};
 
+    friend bool operator==(const CapabilitySet&, const CapabilitySet&) = default;
+
 private:
     std::array<CapabilityState, kThermalCapabilityCount> states_{};
     std::array<std::string, kThermalCapabilityCount> details_{};

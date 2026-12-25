@@ -23,12 +23,6 @@ using namespace thermal_governor;
 
 int g_failures = 0;
 
-std::string number(double value) {
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(2) << value;
-    return out.str();
-}
-
 void report(bool condition, const std::string& what) {
     std::cout << (condition ? "[ ok ] " : "[FAIL] ") << what << '\n';
     if (!condition) {

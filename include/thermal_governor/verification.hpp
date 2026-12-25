@@ -71,6 +71,8 @@ struct VerificationInput {
     /// True when the post-action evaluation reports a hard constraint that
     /// was not violated before the action.
     bool secondary_hard_violation = false;
+    /// Smallest change of the temperature that counts, from the policy.
+    TemperatureDelta improvement_epsilon{0.5};
 
     /// Left-hand side of the "before" evaluation, allowing an exact
     /// improvement epsilon comparison.

@@ -23,7 +23,7 @@ namespace thermal_governor {
 class SocketRuntime {
 public:
     [[nodiscard]] static Status ensure() noexcept;
-    [[nodiscard]] static void release() noexcept;
+    static void release() noexcept;
 };
 
 /// A connected TCP stream socket.

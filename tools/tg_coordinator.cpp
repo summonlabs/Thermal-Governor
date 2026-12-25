@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -179,6 +180,17 @@ struct Options {
     return false;
 }
 
+[[nodiscard]] bool parse_profile(const std::string& text, WorkloadThermalProfile& out) {
+    for (std::uint32_t i = 0; i < 6; ++i) {
+        const auto profile = static_cast<WorkloadThermalProfile>(i);
+        if (text == to_string(profile)) {
+            out = profile;
+            return true;
+        }
+    }
+    return false;
+}
+
 /// Coordinator-side command surface. Every mutation travels the same public
 /// authority path a library caller would use.
 class CoordinatorSession {
@@ -190,6 +202,15 @@ public:
 
 private:
     [[nodiscard]] CommandResponse ok(std::string payload) {
+        // A client refuses a longer answer altogether, so a listing that has
+        // outgrown the bound keeps its newest whole lines and says so.
+        constexpr std::size_t kMaxPayload = (1U << 20) - 128U;
+        if (payload.size() > kMaxPayload) {
+            const std::size_t cut = payload.find('\n', payload.size() - kMaxPayload);
+            const std::size_t omitted = cut == std::string::npos ? payload.size() : cut + 1;
+            payload = "(" + std::to_string(omitted) + " bytes of earlier output omitted)\n" +
+                      payload.substr(omitted);
+        }
         CommandResponse response;
         response.status.code = ThermalErrorCode::NONE;
         response.payload = std::move(payload);
@@ -338,6 +359,12 @@ CommandResponse CoordinatorSession::handle_structured(const CommandRequest& requ
         if (!receipt.has_value()) {
             return fail(receipt);
         }
+        if (receipt.value().history_unsaved) {
+            auto persisted = persist_now();
+            if (!persisted.ok()) {
+                return fail(persisted);
+            }
+        }
         std::string out = "accepted=1 telemetry=";
         out += std::to_string(receipt.value().telemetry_generation.value());
         return ok(out);
@@ -393,9 +420,9 @@ CommandResponse CoordinatorSession::handle_structured(const CommandRequest& requ
         return ok("registered");
     }
     if (request.verb == "register-domain") {
-        if (args.size() < 6) {
+        if (args.size() < 7) {
             return fail(Status::failure(ThermalErrorCode::INVALID_ARGUMENT,
-                                        "register-domain needs at least 6 arguments"));
+                                        "register-domain needs at least 7 arguments"));
         }
         std::uint64_t id = 0;
         std::uint64_t generation = 0;
@@ -492,7 +519,10 @@ CommandResponse CoordinatorSession::handle_structured(const CommandRequest& requ
         std::uint64_t required_samples = 0;
         std::uint64_t min_span_ms = 0;
         if (!parse_u64(args[8], generation) || !parse_u64(args[9], max_age_ms) ||
-            !parse_u64(args[10], required_samples) || !parse_u64(args[11], min_span_ms)) {
+            !parse_u64(args[10], required_samples) || !parse_u64(args[11], min_span_ms) ||
+            required_samples > std::numeric_limits<std::uint32_t>::max() ||
+            max_age_ms > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+            min_span_ms > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             return fail(Status::failure(ThermalErrorCode::INVALID_ARGUMENT,
                                         "malformed policy generation or freshness argument"));
         }
@@ -572,11 +602,9 @@ CommandResponse CoordinatorSession::handle_structured(const CommandRequest& requ
         registration.generation = DeviceGeneration{
             StrongId<DeviceGenerationTag>{device->generation.value() + 1}};
         registration.node = device->node;
-        registration.node_generation = device->evidence.has_value()
-                                           ? device->evidence->subject.node_generation
-                                           : NodeGeneration{StrongId<NodeGenerationTag>{1}};
+        registration.node_generation = device->node_generation;
         registration.rack = device->rack;
-        registration.rack_generation = RackGeneration{StrongId<RackGenerationTag>{1}};
+        registration.rack_generation = device->rack_generation;
         registration.label = device->label;
         registration.provenance = device->provenance;
         registration.capabilities = device->capabilities;
@@ -658,11 +686,19 @@ CommandResponse CoordinatorSession::handle_structured(const CommandRequest& requ
             if (!lifecycle.has_value()) {
                 return fail(lifecycle);
             }
+            auto persisted = persist_now();
+            if (!persisted.ok()) {
+                return fail(persisted);
+            }
             return ok(std::string(to_string(lifecycle.value())));
         }
         auto cancelled = governor_.cancel_action(action, "operator cancel");
         if (!cancelled.has_value()) {
             return fail(cancelled);
+        }
+        auto persisted = persist_now();
+        if (!persisted.ok()) {
+            return fail(persisted);
         }
         return ok(std::string(to_string(cancelled.value())));
     }
@@ -816,11 +852,9 @@ CommandResponse CoordinatorSession::handle_structured(const CommandRequest& requ
         ThermalAdmissionRequest admission;
         admission.domain = ThermalDomainId{StrongId<ThermalDomainIdTag>{domain_id}};
         admission.workload = WorkloadId{StrongId<WorkloadIdTag>{workload_id}};
-        for (std::uint32_t i = 0; i < 6; ++i) {
-            const auto profile = static_cast<WorkloadThermalProfile>(i);
-            if (args[2] == to_string(profile)) {
-                admission.profile = profile;
-            }
+        if (!parse_profile(args[2], admission.profile)) {
+            return fail(Status::failure(ThermalErrorCode::INVALID_ARGUMENT,
+                                        "unknown workload thermal profile"));
         }
         auto explanation = governor_.explain_admission(admission);
         if (!explanation.has_value()) {
@@ -842,11 +876,9 @@ CommandResponse CoordinatorSession::handle_structured(const CommandRequest& requ
         ThermalAdmissionRequest admission;
         admission.domain = ThermalDomainId{StrongId<ThermalDomainIdTag>{domain_id}};
         admission.workload = WorkloadId{StrongId<WorkloadIdTag>{workload_id}};
-        for (std::uint32_t i = 0; i < 6; ++i) {
-            const auto profile = static_cast<WorkloadThermalProfile>(i);
-            if (args[2] == to_string(profile)) {
-                admission.profile = profile;
-            }
+        if (!parse_profile(args[2], admission.profile)) {
+            return fail(Status::failure(ThermalErrorCode::INVALID_ARGUMENT,
+                                        "unknown workload thermal profile"));
         }
         auto result = governor_.evaluate_admission(admission);
         if (!result.has_value()) {
@@ -915,6 +947,14 @@ int main(int argc, char** argv) {
     }
     std::unique_ptr<ThermalGovernor> governor = std::move(created.value());
 
+    // The port is claimed before the durable state is touched: a coordinator
+    // that cannot serve leaves the epoch of the running one alone.
+    auto listener = TcpListener::bind_loopback(options.port);
+    if (!listener.has_value()) {
+        std::fprintf(stderr, "listen failed: %s\n", listener.error().render().c_str());
+        return 1;
+    }
+    TcpListener server = std::move(listener.value());
     if (!options.state_path.empty()) {
         auto loaded = governor->load_durable();
         if (!loaded.ok()) {
@@ -922,13 +962,6 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-
-    auto listener = TcpListener::bind_loopback(options.port);
-    if (!listener.has_value()) {
-        std::fprintf(stderr, "listen failed: %s\n", listener.error().render().c_str());
-        return 1;
-    }
-    TcpListener server = std::move(listener.value());
 
     std::printf("COORDINATOR LISTENING port=%u epoch=%llu\n", static_cast<unsigned>(server.bound_port()),
                 static_cast<unsigned long long>(governor->epoch().value()));
@@ -942,6 +975,7 @@ int main(int argc, char** argv) {
     }
 
     std::atomic<bool> stopping{false};
+    int exit_code = 0;
     std::mutex threads_mutex;
     // A session thread marks itself finished as its last act, so the accept
     // loop joins and drops it: the connection limit bounds the sessions that
@@ -968,6 +1002,10 @@ int main(int argc, char** argv) {
     for (;;) {
         auto accepted = server.accept_one(&stopping);
         if (!accepted.has_value()) {
+            if (!stopping.load()) {
+                std::fprintf(stderr, "accept failed: %s\n", accepted.error().render().c_str());
+                exit_code = 1;
+            }
             break;
         }
         TcpSocket socket = std::move(accepted.value());
@@ -1005,12 +1043,12 @@ int main(int argc, char** argv) {
                     std::set<TcpSocket*>* registry;
                     TcpSocket* socket;
                     ~SessionGuard() {
-                        std::lock_guard<std::mutex> lock(*mutex);
+                        std::lock_guard<std::mutex> leaving(*mutex);
                         registry->erase(socket);
                     }
                 };
                 {
-                    std::lock_guard<std::mutex> lock(sessions_mutex);
+                    std::lock_guard<std::mutex> entering(sessions_mutex);
                     sessions.insert(&socket);
                 }
                 const SessionGuard guard{&sessions_mutex, &sessions, &socket};
@@ -1026,6 +1064,12 @@ int main(int argc, char** argv) {
                     auto frame = socket.recv_frame();
                     if (!frame.has_value()) {
                         return;
+                    }
+                    if (frame.value().kind == MessageKind::RESPONSE_END) {
+                        // The client closes its request group. It is no request
+                        // of its own: an answer to it would be read as the
+                        // answer to the next one.
+                        continue;
                     }
                     if (frame.value().kind == MessageKind::HELLO) {
                         auto registration = wire::decode_worker_registration(
@@ -1047,15 +1091,16 @@ int main(int argc, char** argv) {
                                     }
                                 }
                             }
+                            // A registration that is not durable is not
+                            // acknowledged.
+                            if (status.ok() && !state_path.empty()) {
+                                status = governor->persist();
+                            }
                             response.status.code = status.ok() ? ThermalErrorCode::NONE
                                                                : status.code();
                             response.status.detail = status.error().detail;
                             response.payload = "epoch=" +
                                                std::to_string(governor->epoch().value());
-                            if (status.ok() && !state_path.empty() &&
-                                !governor->persist().ok()) {
-                                std::fprintf(stderr, "durable persistence failed after registration\n");
-                            }
                         }
                         auto encoded = wire::encode_response(response);
                         if (!send_bytes(socket, MessageKind::HELLO_ACK, 0, encoded).ok()) {
@@ -1075,9 +1120,19 @@ int main(int argc, char** argv) {
                             response.status.detail = evidence.error().detail;
                         } else {
                             auto receipt = governor->publish_temperature(evidence.value());
+                            // A change of state is history, and what a
+                            // restarted coordinator resumes from.
+                            auto persisted = Status::success();
+                            if (receipt.has_value() && receipt.value().history_unsaved &&
+                                !state_path.empty()) {
+                                persisted = governor->persist();
+                            }
                             if (!receipt.has_value()) {
                                 response.status.code = receipt.error().code;
                                 response.status.detail = receipt.error().detail;
+                            } else if (!persisted.ok()) {
+                                response.status.code = persisted.code();
+                                response.status.detail = persisted.error().detail;
                             } else {
                                 response.status.code = ThermalErrorCode::NONE;
                                 response.payload = "accepted=1";
@@ -1151,6 +1206,9 @@ int main(int argc, char** argv) {
                                 }
                             }
                         }
+                        if (status.ok() && response.status.ok() && !state_path.empty()) {
+                            status = governor->persist();
+                        }
                         if (!status.ok()) {
                             response.status.code = status.code();
                             response.status.detail = status.error().detail;
@@ -1186,9 +1244,9 @@ int main(int argc, char** argv) {
                             // only raises the cooperative stop flag and then
                             // returns, so the joining thread is never this
                             // thread and no socket is closed underneath a
-                            // concurrent select().
+                            // concurrent select(). The socket closes with this
+                            // thread, after it has left the session registry.
                             stopping.store(true);
-                            socket.close();
                             return;
                         } else {
                             response = session.handle(command.value());
@@ -1228,7 +1286,14 @@ int main(int argc, char** argv) {
         threads.clear();
     }
     server.close();
+    // Repeating a completed shutdown changes nothing; one that could not save
+    // the state is tried once more and decides the exit code.
+    auto stopped = governor->shutdown();
+    if (!stopped.ok()) {
+        std::fprintf(stderr, "final save failed: %s\n", stopped.error().render().c_str());
+        exit_code = 1;
+    }
     std::printf("COORDINATOR STOPPED\n");
     std::fflush(stdout);
-    return 0;
+    return exit_code;
 }

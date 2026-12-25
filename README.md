@@ -295,8 +295,8 @@ identities where duplication is illegal. The container declares a magic number, 
 record count, record lengths and checksums.
 
 Writes are transactional: serialise, write a unique temporary sibling, flush, close, atomically
-replace the authoritative file, and clean up. Windows replacement semantics use `ReplaceFileW`
-with a `MoveFileExW` fallback. An intended-durable mutation is never acknowledged before the
+replace the authoritative file, and clean up. On Windows the replacement is a single `MoveFileExW`,
+repeated for a bounded time while another process holds the file open. An intended-durable mutation is never acknowledged before the
 flush crosses the durability boundary. Concurrent saves of the same destination are serialised and
 each uses its own scratch file.
 
@@ -517,8 +517,8 @@ synchronise explicitly, and a hang is treated as a defect to diagnose rather tha
 The suites are `quantity`, `identity`, `policy`, `headroom`,
 `evidence`, `coupling`, `protocol`, `persistence`, `transport`,
 `explanation`, `state_machine`, `governance`, `actions`, `recovery`,
-`fencing`, `restart`, `property`, `adversarial`, `concurrency`,
-`multiprocess`, `nvml` and `cuda`: 229 cases covering unit behaviour, integration,
+`fencing`, `restart`, `authority`, `property`, `adversarial`, `concurrency`,
+`multiprocess`, `nvml` and `cuda`: 285 cases covering unit behaviour, integration,
 end-to-end flows, the state machine, property and seeded-randomised invariants, adversarial
 corruption and stale-authority attacks, multi-threaded stress with deterministic races, real
 multiprocess worker death and reincarnation, real coordinator crash and restart, real NVML telemetry

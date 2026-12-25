@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -48,10 +49,6 @@ struct Options {
     }
     out = argv[++index];
     return true;
-}
-
-[[nodiscard]] bool parse_u64_argument(const std::string& text, std::uint64_t& out) {
-    return parse_u64(text, out);
 }
 
 /// Build an observation for the current synthetic temperature.
@@ -141,7 +138,8 @@ int main(int argc, char** argv) {
         } else if (argument == "--repeat") {
             if (!option_value(argc, argv, i, value)) return 2;
             std::uint64_t repeat = 0;
-            if (!parse_u64(value, repeat)) return 2;
+            if (!parse_u64(value, repeat) || repeat > std::numeric_limits<std::uint32_t>::max())
+                return 2;
             options.repeat = static_cast<std::uint32_t>(repeat);
         } else if (argument == "--ready-file") {
             if (!option_value(argc, argv, i, value)) return 2;
@@ -277,8 +275,10 @@ int main(int argc, char** argv) {
         if (!group_status.ok()) {
             return false;
         }
+        bool answered = false;
         for (const auto& frame : frames) {
             if (frame.kind == MessageKind::PUBLISH_ACK) {
+                answered = true;
                 auto response = wire::decode_response(frame.payload.data(), frame.payload.size());
                 if (response.has_value() && response.value().status.ok()) {
                     std::printf("PUBLISHED seq=%llu temp=%.1f\n",
@@ -336,8 +336,7 @@ int main(int argc, char** argv) {
                 result.worker_boot = action.value().authority.worker_boot;
                 result.device_generation = action.value().authority.device_generation;
                 result.domain_generation = action.value().authority.domain_generation;
-                result.policy_generation =
-                    ThermalPolicyGeneration{StrongId<ThermalPolicyGenerationTag>{1}};
+                result.policy_generation = action.value().authority.policy_generation;
                 result.telemetry_generation = TelemetryGeneration{
                     StrongId<TelemetryGenerationTag>{static_cast<std::uint64_t>(sequence)}};
                 result.backend_succeeded = true;
@@ -358,7 +357,8 @@ int main(int argc, char** argv) {
                 return false;
             }
         }
-        return true;
+        // Only an answer to this reading lets the worker go on.
+        return answered;
     };
 
     for (std::uint32_t round = 0; round < options.repeat && connected; ++round) {

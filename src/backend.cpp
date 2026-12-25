@@ -9,10 +9,6 @@
 namespace thermal_governor {
 namespace {
 
-[[nodiscard]] Status unsupported(const char* what) {
-    return Status::failure(ThermalErrorCode::CAPABILITY_UNSUPPORTED, what);
-}
-
 template <class T>
 [[nodiscard]] Result<T> unsupported_result(const char* what) {
     return ThermalError{ThermalErrorCode::CAPABILITY_UNSUPPORTED, what};

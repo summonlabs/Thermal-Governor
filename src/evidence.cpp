@@ -127,6 +127,20 @@ Status validate_evidence_structure(const ThermalEvidence& evidence) {
         return Status::failure(ThermalErrorCode::INVALID_ARGUMENT,
                                "evidence provenance overstates its measurement source");
     }
+    if (evidence.throttle.has_value()) {
+        // The classification follows from the reasons. A record that names
+        // thermal reasons and denies them, or the reverse, proves neither.
+        const ThrottleClass claimed = evidence.throttle->classification;
+        const ThrottleClass derived =
+            ThrottleObservation::from_raw(evidence.throttle->raw_reasons).classification;
+        const bool unresolved = claimed == ThrottleClass::THROTTLE_UNKNOWN ||
+                                claimed == ThrottleClass::THROTTLE_UNSUPPORTED;
+        if (unresolved ? derived == ThrottleClass::THERMAL_THROTTLE_OBSERVED
+                       : claimed != derived) {
+            return Status::failure(ThermalErrorCode::INVALID_ARGUMENT,
+                                   "throttle classification contradicts the throttle reasons");
+        }
+    }
     if (evidence.cooling.has_value() &&
         evidence.cooling->provenance == Provenance::REAL &&
         evidence.source == MeasurementSource::SYNTHETIC_MODEL) {

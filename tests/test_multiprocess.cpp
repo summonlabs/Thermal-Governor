@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -349,7 +350,9 @@ TG_CASE(multiprocess, full_worker_and_coordinator_lifecycle) {
 
     TG_PHASE("REINCARNATE");
     tg::ChildProcess worker_a2;
-    TG_CHECK(start_worker(worker_a2, coordinator.port, 1, 2, 1, 1, "62"));
+    // The domain was derated when its worker died. The new incarnation has to
+    // prove recovery with the samples the policy asks for.
+    TG_CHECK(start_worker(worker_a2, coordinator.port, 1, 2, 1, 1, "62,62,62"));
     const std::string recovered = evaluate_domain(coordinator.port, 1);
     if (!payload_contains(recovered, "NORMAL")) {
         std::printf("NOTE reincarnated evaluation:\n%s\n", recovered.c_str());
@@ -591,5 +594,256 @@ TG_CASE(multiprocess, shutdown_does_not_wait_for_an_idle_session) {
     TG_CHECK_EQ(exit_code, 0U);
     coordinator.process.close();
     idle.value().close();
+    tg::remove_file(coordinator.state_path);
+}
+
+namespace {
+
+/// Ends a coordinator or worker on every way out of a case.
+struct StopGuard {
+    tg::ChildProcess& process;
+    explicit StopGuard(tg::ChildProcess& owned) : process(owned) {}
+    ~StopGuard() { stop_process(process); }
+    StopGuard(const StopGuard&) = delete;
+    StopGuard& operator=(const StopGuard&) = delete;
+};
+
+[[nodiscard]] bool command_ok(std::uint16_t port, const std::string& verb,
+                              std::vector<std::string> arguments) {
+    auto response = run_command(port, verb, std::move(arguments));
+    return response.has_value() && response.value().status.ok();
+}
+
+[[nodiscard]] bool register_domain_one(std::uint16_t port) {
+    return command_ok(port, "register-domain",
+                      {"1", "1", "ACCELERATOR", "SYNTHETIC", "HOTTEST_MEMBER_GOVERNS", "GPU0", "1",
+                       "d:1:1"});
+}
+
+}  // namespace
+
+TG_CASE(multiprocess, an_epoch_is_durable_before_it_is_served) {
+    const std::string state = tg::unique_temp_path("tg-mp-epochs");
+    tg::remove_file(state);
+    for (std::uint64_t run = 1; run <= 3; ++run) {
+        CoordinatorHandle coordinator;
+        const StopGuard stop(coordinator.process);
+        coordinator.state_path = state;
+        TG_CHECK(start_coordinator(coordinator));
+        TG_CHECK_EQ(epoch_of(coordinator.port), run);
+        // The guard kills the process: nothing asked it to save.
+    }
+    tg::remove_file(state);
+}
+
+TG_CASE(multiprocess, every_answer_belongs_to_its_request) {
+    CoordinatorHandle coordinator;
+    const StopGuard stop(coordinator.process);
+    coordinator.state_path = tg::unique_temp_path("tg-mp-answers");
+    tg::remove_file(coordinator.state_path);
+    TG_CHECK(start_coordinator(coordinator));
+    auto connected = TcpSocket::connect_to("127.0.0.1", coordinator.port);
+    TG_CHECK(connected.has_value());
+    TcpSocket socket = std::move(connected.value());
+    for (int request = 0; request < 3; ++request) {
+        wire::CommandRequest command;
+        command.verb = "epoch";
+        TG_CHECK(send_group(socket, MessageKind::QUERY_REQUEST, wire::encode_command(command)).ok());
+        std::vector<Frame> frames;
+        TG_CHECK(read_group(socket, frames).ok());
+        TG_CHECK_EQ(frames.size(), std::size_t{1});
+        TG_CHECK(frames.front().kind == MessageKind::QUERY_RESPONSE);
+    }
+    tg::remove_file(coordinator.state_path);
+}
+
+TG_CASE(multiprocess, a_crash_does_not_lift_a_restriction) {
+    const std::string state = tg::unique_temp_path("tg-mp-restricted");
+    tg::remove_file(state);
+    {
+        CoordinatorHandle coordinator;
+        const StopGuard stop(coordinator.process);
+        coordinator.state_path = state;
+        TG_CHECK(start_coordinator(coordinator));
+        TG_CHECK(command_ok(coordinator.port, "set-thresholds",
+                            {"75", "80", "88", "72", "3", "2", "1", "1", "2", "60000", "3", "0"}));
+        TG_CHECK(register_domain_one(coordinator.port));
+        tg::ChildProcess worker;
+        const StopGuard stop_worker(worker);
+        TG_CHECK(start_worker(worker, coordinator.port, 1, 1, 1, 1, "85"));
+    }
+    CoordinatorHandle restarted;
+    const StopGuard stop(restarted.process);
+    restarted.state_path = state;
+    TG_CHECK(start_coordinator(restarted));
+    tg::ChildProcess worker;
+    const StopGuard stop_worker(worker);
+    TG_CHECK(start_worker(worker, restarted.port, 1, 2, 1, 1, "60"));
+    const std::string held = evaluate_domain(restarted.port, 1);
+    if (!payload_contains(held, "State: DERATED")) {
+        std::printf("NOTE evaluation after the restart:\n%s\n", held.c_str());
+        std::fflush(stdout);
+    }
+    TG_CHECK(payload_contains(held, "State: DERATED"));
+    tg::remove_file(state);
+}
+
+TG_CASE(multiprocess, an_acknowledged_cancellation_survives_a_crash) {
+    const std::string state = tg::unique_temp_path("tg-mp-cancel");
+    tg::remove_file(state);
+    {
+        CoordinatorHandle coordinator;
+        const StopGuard stop(coordinator.process);
+        coordinator.state_path = state;
+        TG_CHECK(start_coordinator(coordinator));
+        TG_CHECK(register_domain_one(coordinator.port));
+        auto action = run_command(coordinator.port, "authorize-mitigation",
+                                  {"1", "REQUEST_CLOCK_REDUCTION"});
+        TG_CHECK(action.has_value() && action.value().status.ok());
+        const std::string id = action.value().payload.substr(std::string("action=").size());
+        TG_CHECK(command_ok(coordinator.port, "cancel", {id}));
+    }
+    CoordinatorHandle restarted;
+    const StopGuard stop(restarted.process);
+    restarted.state_path = state;
+    TG_CHECK(start_coordinator(restarted));
+    auto actions = run_command(restarted.port, "actions");
+    TG_CHECK(actions.has_value() && actions.value().status.ok());
+    TG_CHECK(payload_contains(actions.value().payload, "Lifecycle: CANCELLED"));
+    tg::remove_file(state);
+}
+
+TG_CASE(multiprocess, nothing_is_acknowledged_that_could_not_be_saved) {
+    const std::string state = tg::unique_temp_path("tg-mp-unsaved");
+    tg::remove_file(state);
+    CoordinatorHandle coordinator;
+    const StopGuard stop(coordinator.process);
+    coordinator.state_path = state;
+    TG_CHECK(start_coordinator(coordinator));
+    TG_CHECK(command_ok(coordinator.port, "persist", {}));
+    {
+        // An open reader that shares no deletion keeps the file from being
+        // replaced.
+        std::ifstream hold(state, std::ios::binary);
+        TG_CHECK(hold.good());
+        TG_PHASE("REGISTRATION");
+        tg::ChildProcess worker;
+        const StopGuard stop_worker(worker);
+        TG_CHECK(!start_worker(worker, coordinator.port, 1, 1, 1, 1, "60"));
+        TG_PHASE("SHUTDOWN");
+        TG_CHECK(!command_ok(coordinator.port, "shutdown", {}));
+        std::uint32_t exit_code = 0;
+        TG_CHECK(coordinator.process.wait(exit_code));
+        TG_CHECK_EQ(exit_code, 1U);
+    }
+    tg::remove_file(state);
+}
+
+TG_CASE(multiprocess, a_repeated_reading_makes_up_for_a_failed_save) {
+    CoordinatorHandle coordinator;
+    const StopGuard stop(coordinator.process);
+    coordinator.state_path = tg::unique_temp_path("tg-mp-repeat");
+    tg::remove_file(coordinator.state_path);
+    TG_CHECK(start_coordinator(coordinator));
+    TG_CHECK(command_ok(coordinator.port, "register-device",
+                        {"1", "1", "1", "1", "1", "1", "gpu", "SUPPORTED_SYNTHETIC", "UNSUPPORTED",
+                         "UNSUPPORTED", "SYNTHETIC"}));
+    TG_CHECK(register_domain_one(coordinator.port));
+    ThermalEvidence reading = make_evidence(
+        1, 1, 85.0, 1, CoordinatorEpoch{StrongId<CoordinatorEpochTag>{1}}, 0, 0);
+    const std::string payload = hex_of(wire::encode_evidence(reading));
+    {
+        std::ifstream hold(coordinator.state_path, std::ios::binary);
+        TG_CHECK(hold.good());
+        auto refused = run_command(coordinator.port, "publish", {}, payload);
+        TG_CHECK(refused.has_value() && !refused.value().status.ok());
+    }
+    auto repeated = run_command(coordinator.port, "publish", {}, payload);
+    TG_CHECK(repeated.has_value() && repeated.value().status.ok());
+    auto stored = DurableStore(coordinator.state_path).load();
+    TG_CHECK(stored.has_value());
+    TG_CHECK(!stored.value().state.transitions.empty());
+    TG_CHECK_EQ(stored.value().state.transitions.back().to, ThermalState::DERATED);
+    tg::remove_file(coordinator.state_path);
+}
+
+TG_CASE(multiprocess, a_malformed_argument_is_refused) {
+    CoordinatorHandle coordinator;
+    const StopGuard stop(coordinator.process);
+    coordinator.state_path = tg::unique_temp_path("tg-mp-arguments");
+    tg::remove_file(coordinator.state_path);
+    TG_CHECK(start_coordinator(coordinator));
+    TG_CHECK(register_domain_one(coordinator.port));
+    TG_CHECK(!command_ok(coordinator.port, "admission", {"1", "1", "LOW_INTENSITY"}));
+    TG_CHECK(!command_ok(coordinator.port, "worker-death", {" 1", "1"}));
+    TG_CHECK(!command_ok(coordinator.port, "register-device",
+                         {"-1", "1", "1", "1", "1", "1", "gpu", "SUPPORTED_SYNTHETIC",
+                          "UNSUPPORTED", "UNSUPPORTED", "SYNTHETIC"}));
+    // One more than fits into the sample count: it must not become one sample.
+    TG_CHECK(!command_ok(coordinator.port, "set-thresholds",
+                         {"75", "80", "88", "72", "3", "2", "1", "1", "2", "60000", "4294967297",
+                          "0"}));
+    TG_CHECK(!command_ok(coordinator.port, "set-thresholds",
+                         {"75", "80", "88", "72", "3", "2", "1", "inf", "2", "60000", "3", "0"}));
+    tg::remove_file(coordinator.state_path);
+}
+
+TG_CASE(multiprocess, a_domain_without_its_policy_argument_is_refused) {
+    CoordinatorHandle coordinator;
+    const StopGuard stop(coordinator.process);
+    coordinator.state_path = tg::unique_temp_path("tg-mp-short");
+    tg::remove_file(coordinator.state_path);
+    TG_CHECK(start_coordinator(coordinator));
+    auto response = run_command(
+        coordinator.port, "register-domain",
+        {"1", "1", "ACCELERATOR", "SYNTHETIC", "HOTTEST_MEMBER_GOVERNS", "GPU0"});
+    TG_CHECK(response.has_value());
+    TG_CHECK_EQ(response.value().status.code, ThermalErrorCode::INVALID_ARGUMENT);
+    TG_CHECK(command_ok(coordinator.port, "status", {}));
+    tg::remove_file(coordinator.state_path);
+}
+
+TG_CASE(multiprocess, a_new_device_generation_keeps_the_node_and_the_rack) {
+    CoordinatorHandle coordinator;
+    const StopGuard stop(coordinator.process);
+    coordinator.state_path = tg::unique_temp_path("tg-mp-device");
+    tg::remove_file(coordinator.state_path);
+    TG_CHECK(start_coordinator(coordinator));
+    TG_CHECK(command_ok(coordinator.port, "register-device",
+                        {"1", "1", "4", "7", "5", "9", "gpu", "SUPPORTED_SYNTHETIC", "UNSUPPORTED",
+                         "UNSUPPORTED", "SYNTHETIC"}));
+    TG_CHECK(command_ok(coordinator.port, "bump-device-generation", {"1"}));
+    auto stored = DurableStore(coordinator.state_path).load();
+    TG_CHECK(stored.has_value());
+    const auto& devices = stored.value().state.devices;
+    TG_CHECK_EQ(devices.size(), std::size_t{1});
+    TG_CHECK_EQ(devices.front().generation.value(), 2U);
+    TG_CHECK_EQ(devices.front().node_generation.value(), 7U);
+    TG_CHECK_EQ(devices.front().rack_generation.value(), 9U);
+    tg::remove_file(coordinator.state_path);
+}
+
+TG_CASE(multiprocess, a_long_history_is_still_answered) {
+    CoordinatorHandle coordinator;
+    const StopGuard stop(coordinator.process);
+    coordinator.state_path = tg::unique_temp_path("tg-mp-history");
+    tg::remove_file(coordinator.state_path);
+    DurableState state;
+    state.format_version = kPersistenceFormatVersion;
+    state.coordinator = CoordinatorId{StrongId<CoordinatorIdTag>{1}};
+    state.coordinator_epoch = CoordinatorEpoch{StrongId<CoordinatorEpochTag>{1}};
+    for (std::uint64_t i = 1; i <= 40000; ++i) {
+        StateTransitionRecord record;
+        record.domain = ThermalDomainId{StrongId<ThermalDomainIdTag>{1}};
+        record.coordinator_epoch = state.coordinator_epoch;
+        record.sequence = i;
+        state.transitions.push_back(record);
+    }
+    state.sequence = 40000;
+    TG_CHECK(DurableStore(coordinator.state_path).save(state).ok());
+    TG_CHECK(start_coordinator(coordinator));
+    auto history = run_command(coordinator.port, "history");
+    TG_CHECK(history.has_value() && history.value().status.ok());
+    TG_CHECK(payload_contains(history.value().payload, "seq=40000"));
     tg::remove_file(coordinator.state_path);
 }

@@ -168,8 +168,9 @@ RecoveryAssessment evaluate_recovery(const RecoveryInput& input) {
     }
 
     out.coupled_domains_satisfied = input.coupled_domains_recovered;
-    if (policy.recovery.require_coupled_domains_recovered && input.coupled_domains_checked &&
-        !input.coupled_domains_recovered) {
+    const bool coupled_required = policy.recovery.require_coupled_domains_recovered &&
+                                  policy.coupling.require_coupled_recovery;
+    if (coupled_required && input.coupled_domains_checked && !input.coupled_domains_recovered) {
         out.blocking_reasons.add(ThermalReasonCode::RECOVERY_BLOCKED_BY_COUPLED_DOMAIN);
     }
 
@@ -182,14 +183,16 @@ RecoveryAssessment evaluate_recovery(const RecoveryInput& input) {
     // stops at the first witness from a superseded boot, epoch or device
     // generation. It is therefore reported as a diagnostic, not used as a
     // second gate.
-    out.allowed = out.temperature_below_threshold && out.headroom_requirement_satisfied &&
-                  out.throttle_clear &&
-                  qualifying >= out.required_samples && out.qualifying_span >= out.required_span &&
-                  out.distinct_witnesses >= out.required_witnesses &&
-                  out.coupled_domains_satisfied &&
-                  (!policy.recovery.require_explicit_authorization || input.explicit_authorization) &&
-                  !(input.evidence_provenance == Provenance::UNSUPPORTED &&
-                    policy.recovery.forbid_recovery_after_unsupported_evidence);
+    out.allowed_without_coupling =
+        out.temperature_below_threshold && out.headroom_requirement_satisfied &&
+        out.throttle_clear &&
+        qualifying >= out.required_samples && out.qualifying_span >= out.required_span &&
+        out.distinct_witnesses >= out.required_witnesses &&
+        (!policy.recovery.require_explicit_authorization || input.explicit_authorization) &&
+        !(input.evidence_provenance == Provenance::UNSUPPORTED &&
+          policy.recovery.forbid_recovery_after_unsupported_evidence);
+    out.allowed = out.allowed_without_coupling &&
+                  (!coupled_required || out.coupled_domains_satisfied);
 
     if (out.allowed) {
         out.satisfied_reasons.add(ThermalReasonCode::RECOVERY_AUTHORIZED);

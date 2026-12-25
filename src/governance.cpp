@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -55,6 +56,10 @@ struct DomainEvidence {
     ThermalEvidence evidence;
     bool synthesized = false;
     AggregationRule rule = AggregationRule::HOTTEST_MEMBER_GOVERNS;
+    /// Every held record the domain temperature rests on, in member order.
+    std::vector<const ThermalEvidence*> contributors;
+    /// False when a member of an aggregate has no evidence at all.
+    bool complete = true;
 };
 
 [[nodiscard]] std::optional<DomainEvidence> gather_domain_evidence(
@@ -66,6 +71,7 @@ struct DomainEvidence {
     if (direct != evidence.end()) {
         DomainEvidence out;
         out.evidence = direct->second;
+        out.contributors.push_back(&direct->second);
         return out;
     }
 
@@ -80,9 +86,25 @@ struct DomainEvidence {
     if (members.empty()) {
         return std::nullopt;
     }
-    if (members.size() == 1) {
+    if (definition.aggregation == AggregationRule::NODE_SENSOR_GOVERNS) {
+        // The declared sensor is the measurement of the domain. No other
+        // member stands in for it when it is silent.
+        for (const auto* candidate : members) {
+            if (candidate->subject.kind == SubjectKind::NODE) {
+                DomainEvidence out;
+                out.evidence = *candidate;
+                out.rule = definition.aggregation;
+                out.contributors.push_back(candidate);
+                return out;
+            }
+        }
+        return std::nullopt;
+    }
+    if (definition.members.size() == 1 &&
+        definition.aggregation == AggregationRule::HOTTEST_MEMBER_GOVERNS) {
         DomainEvidence out;
         out.evidence = *members.front();
+        out.contributors = members;
         return out;
     }
 
@@ -94,31 +116,32 @@ struct DomainEvidence {
     DomainEvidence out;
     out.synthesized = true;
     out.rule = aggregate.value().rule;
+    out.contributors = members;
+    out.complete = members.size() == definition.members.size();
+    // The aggregate keeps the whole governing record: its device, the worker
+    // that measured it and the instant of the measurement belong together, so
+    // an action planned on it is bound to the incarnation that serves it.
     out.evidence = *members.front();
-    out.evidence.temperature = aggregate.value().temperature;
-    out.evidence.provenance = aggregate.value().provenance;
-    // The aggregate keeps the governing member identity, so the record
-    // still carries a real device generation and the policy requirement
-    // that recovery witnesses share the current device generation remains
-    // satisfiable.
     for (const auto* candidate : members) {
         if (candidate->subject == aggregate.value().governing_member) {
-            out.evidence.subject = candidate->subject;
+            out.evidence = *candidate;
             break;
         }
     }
+    out.evidence.temperature = aggregate.value().temperature;
+    out.evidence.provenance = aggregate.value().provenance;
     out.evidence.domain = definition.id;
     out.evidence.domain_generation = definition.generation;
     if (out.evidence.provenance != Provenance::REAL) {
         out.evidence.source = MeasurementSource::SYNTHETIC_MODEL;
-        for (const auto& candidate : members) {
-            if (candidate->subject == aggregate.value().governing_member) {
-                out.evidence.throttle = candidate->throttle;
-                out.evidence.current_clock = candidate->current_clock;
-                out.evidence.max_clock = candidate->max_clock;
-                out.evidence.temperature_limit = candidate->temperature_limit;
-                break;
-            }
+    }
+    // A member that throttles thermally is not hidden by a hotter one that
+    // does not.
+    for (const auto* candidate : members) {
+        if (candidate->throttle.has_value() &&
+            candidate->throttle->classification == ThrottleClass::THERMAL_THROTTLE_OBSERVED) {
+            out.evidence.throttle = candidate->throttle;
+            break;
         }
     }
     return out;
@@ -135,6 +158,13 @@ struct ThermalGovernor::Impl {
     mutable std::mutex state_mutex;
     /// Guards the published immutable snapshot pointer only.
     mutable std::mutex snapshot_mutex;
+    /// Keeps the capture of durable state and its save one step, so an older
+    /// capture never replaces a newer one that was already acknowledged.
+    /// Always taken before state_mutex.
+    std::mutex persist_mutex;
+    /// Serialises shutdown and guards its result.
+    std::mutex shutdown_mutex;
+    bool shutdown_complete = false;
 
     CoordinatorEpoch epoch{StrongId<CoordinatorEpochTag>{1}};
     ThermalPolicyGeneration policy_generation{StrongId<ThermalPolicyGenerationTag>{1}};
@@ -160,6 +190,8 @@ struct ThermalGovernor::Impl {
         }
     }
     std::uint64_t sequence = 0;
+    /// The last transition a completed save contains.
+    std::uint64_t saved_sequence = 0;
 
     std::unordered_map<std::uint64_t, ThermalPolicy> policies;
     std::unordered_map<std::uint64_t, DeviceRegistration> devices;
@@ -175,6 +207,15 @@ struct ThermalGovernor::Impl {
     std::unordered_set<std::string> invalidated_evidence;
     std::unordered_map<std::uint64_t, RecoveryHistory> recovery_histories;
     std::unordered_map<std::uint64_t, ThermalEvaluation> evaluations;
+    /// The last evaluation of a domain that rested on evidence. A domain that
+    /// loses its evidence, its worker or its coordinator while restricted is
+    /// still restricted when evidence returns.
+    struct ResolvedState {
+        ThermalState state = ThermalState::UNKNOWN;
+        DeratingLevel derating = DeratingLevel::UNKNOWN;
+        ThermalState own_state = ThermalState::UNKNOWN;
+    };
+    std::unordered_map<std::uint64_t, ResolvedState> last_resolved;
     std::unordered_set<std::uint64_t> explicit_recovery;
     std::unordered_map<std::uint64_t, WorkerRecord> workers;
 
@@ -197,6 +238,123 @@ struct ThermalGovernor::Impl {
         return recovery_histories[domain.value()];
     }
 
+    /// Freshness of one held record now, from its measurement time alone. The
+    /// age is computed unsigned, so no measurement time can wrap around.
+    [[nodiscard]] FreshnessState freshness_of(const ThermalEvidence& record,
+                                              const ThermalPolicy& policy) const {
+        if (invalidated_evidence.find(record.subject.key()) != invalidated_evidence.end()) {
+            return FreshnessState::GENERATION_INVALIDATED;
+        }
+        const std::int64_t now = clock->now().time_since_epoch().count();
+        const std::int64_t measured = record.measured_at.time_since_epoch().count();
+        if (measured > now) {
+            return FreshnessState::STALE;
+        }
+        const std::uint64_t age =
+            static_cast<std::uint64_t>(now) - static_cast<std::uint64_t>(measured);
+        constexpr std::uint64_t ticks = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<SteadyTimePoint::duration>(Milliseconds{1}).count());
+        const auto limit = static_cast<std::uint64_t>(policy.freshness.max_age.count());
+        return age / ticks > limit || (age / ticks == limit && age % ticks != 0)
+                   ? FreshnessState::STALE
+                   : FreshnessState::FRESH;
+    }
+
+    /// Freshness of the evidence a domain rests on: its weakest record governs.
+    [[nodiscard]] FreshnessState freshness_of(const DomainEvidence& gathered,
+                                              const ThermalPolicy& policy) const {
+        FreshnessState weakest =
+            gathered.complete ? FreshnessState::FRESH : FreshnessState::UNKNOWN;
+        for (const auto* record : gathered.contributors) {
+            const FreshnessState state = freshness_of(*record, policy);
+            if (state == FreshnessState::GENERATION_INVALIDATED) {
+                return state;
+            }
+            if (state != FreshnessState::FRESH && weakest == FreshnessState::FRESH) {
+                weakest = state;
+            }
+        }
+        return weakest;
+    }
+
+    /// Mark a held record as superseded, and end the qualifying run of every
+    /// domain that rests on it.
+    void invalidate_evidence(const std::string& key, const ThermalEvidence& record) {
+        invalidated_evidence.insert(key);
+        for (const auto domain : domains.domains_for_subject(record.subject)) {
+            history_for(domain).clear();
+        }
+        if (record.subject.kind == SubjectKind::THERMAL_DOMAIN) {
+            history_for(record.subject.domain).clear();
+        }
+    }
+
+    /// The generations that are current for the binding of an action.
+    [[nodiscard]] AuthoritySnapshot current_authority(
+        const ActionAuthority& authority, const ThermalDomainDefinition& definition) const {
+        AuthoritySnapshot current;
+        current.coordinator_epoch = epoch;
+        current.action_generation = action_generation;
+        current.domain_generation = definition.generation;
+        current.topology_generation = topology_generation;
+        current.capability_generation = capability_generation;
+        // The generation of the policy that governs this domain. The runtime
+        // counter also moves when another policy is installed.
+        const ThermalPolicy* policy = policy_for(definition);
+        current.policy_generation =
+            policy != nullptr ? policy->generation : ThermalPolicyGeneration{};
+        // Worker and telemetry are read from the evidence held for the device
+        // the action addresses, never from the plan itself.
+        std::optional<ThermalEvidence> held;
+        if (authority.device.is_valid()) {
+            const auto it = evidence.find(
+                SubjectRef::for_device(authority.device, authority.device_generation).key());
+            if (it != evidence.end()) {
+                held = it->second;
+            }
+            const auto device = devices.find(authority.device.value());
+            if (device != devices.end()) {
+                current.device_generation = device->second.generation;
+            }
+        } else if (const auto gathered = gather_domain_evidence(definition, evidence);
+                   gathered.has_value()) {
+            held = gathered->evidence;
+            current.device_generation = gathered->evidence.subject.device_generation;
+        }
+        if (held.has_value()) {
+            current.telemetry_generation = held->telemetry_generation;
+            current.worker_boot = held->worker_boot;
+        }
+        if (authority.worker.is_valid()) {
+            const auto worker = workers.find(authority.worker.value());
+            if (worker == workers.end() || !worker->second.alive ||
+                !(worker->second.boot == authority.worker_boot)) {
+                current.worker_boot = WorkerBootId{};
+            }
+        }
+        return current;
+    }
+
+    /// Make room for one more action. Settled actions leave oldest first; an
+    /// unsettled one is never dropped.
+    [[nodiscard]] bool reserve_action() {
+        while (!actions.empty() && actions.size() >= config.max_actions) {
+            auto oldest = actions.end();
+            for (auto it = actions.begin(); it != actions.end(); ++it) {
+                if (is_terminal(it->second.lifecycle) &&
+                    (oldest == actions.end() || it->first < oldest->first)) {
+                    oldest = it;
+                }
+            }
+            if (oldest == actions.end()) {
+                return false;
+            }
+            action_baselines.erase(oldest->first);
+            actions.erase(oldest);
+        }
+        return actions.size() < config.max_actions;
+    }
+
     void record_transition(const ThermalDomainId domain,
                            const ThermalDomainGeneration domain_generation,
                            const ThermalEvaluation& evaluation) {
@@ -216,6 +374,17 @@ struct ThermalGovernor::Impl {
         // hysteresis retains the same state. Only the durable history record
         // is deduplicated.
         evaluations[domain.value()] = evaluation;
+        if (!is_unresolved(evaluation.state)) {
+            // An operator authorises the recovery from one restriction. The
+            // next one needs an authorisation of its own.
+            const auto before = last_resolved.find(domain.value());
+            if (is_restrictive(evaluation.state) &&
+                (before == last_resolved.end() || !is_restrictive(before->second.state))) {
+                explicit_recovery.erase(domain.value());
+            }
+            last_resolved[domain.value()] =
+                ResolvedState{evaluation.state, evaluation.derating, evaluation.own_state};
+        }
         if (!changed) {
             return;
         }
@@ -229,10 +398,13 @@ struct ThermalGovernor::Impl {
         record.derating_to = evaluation.derating;
         record.decision = evaluation.decision;
         record.temperature = evaluation.headroom.current_temperature;
-        record.policy_generation = policy_generation;
+        record.policy_generation = evaluation.policy_generation;
         record.telemetry_generation = evaluation.telemetry_generation;
         record.coordinator_epoch = epoch;
         record.sequence = ++sequence;
+        if (config.max_history_records == 0) {
+            return;
+        }
         if (history.size() >= config.max_history_records) {
             history.erase(history.begin(),
                           history.begin() + static_cast<std::ptrdiff_t>(
@@ -281,12 +453,12 @@ struct ThermalGovernor::Impl {
                     evaluation->second.permitted_concurrency;
                 domain_snapshot.envelope = make_envelope(*definition, evaluation->second);
             }
-            const SubjectRef self =
-                SubjectRef::for_domain(definition->id, definition->generation);
-            const auto direct = evidence.find(self.key());
-            if (direct != evidence.end()) {
-                domain_snapshot.evidence = direct->second;
-                domain_snapshot.freshness = direct->second.freshness;
+            const ThermalPolicy* policy = policy_for(*definition);
+            if (const auto gathered = gather_domain_evidence(*definition, evidence);
+                gathered.has_value() && policy != nullptr) {
+                domain_snapshot.freshness = freshness_of(*gathered, *policy);
+                domain_snapshot.evidence = gathered->evidence;
+                domain_snapshot.evidence->freshness = domain_snapshot.freshness;
             }
             for (const auto& edge : couplings.edges()) {
                 if (edge.source == domain_id || edge.destination == domain_id) {
@@ -301,7 +473,9 @@ struct ThermalGovernor::Impl {
             device_snapshot.device = registration.device;
             device_snapshot.generation = registration.generation;
             device_snapshot.node = registration.node;
+            device_snapshot.node_generation = registration.node_generation;
             device_snapshot.rack = registration.rack;
+            device_snapshot.rack_generation = registration.rack_generation;
             device_snapshot.label = registration.label;
             device_snapshot.capabilities = registration.capabilities;
             device_snapshot.provenance = registration.provenance;
@@ -311,8 +485,15 @@ struct ThermalGovernor::Impl {
                 SubjectRef::for_device(registration.device, registration.generation);
             const auto it = evidence.find(subject.key());
             if (it != evidence.end()) {
+                const auto* owner = device_snapshot.domains.empty()
+                                        ? nullptr
+                                        : domains.find(device_snapshot.domains.front());
+                const ThermalPolicy* policy = owner != nullptr ? policy_for(*owner) : nullptr;
+                if (policy != nullptr) {
+                    device_snapshot.freshness = freshness_of(it->second, *policy);
+                }
                 device_snapshot.evidence = it->second;
-                device_snapshot.freshness = it->second.freshness;
+                device_snapshot.evidence->freshness = device_snapshot.freshness;
                 device_snapshot.temperature = it->second.temperature;
                 device_snapshot.throttle = it->second.throttle;
             }
@@ -431,7 +612,8 @@ struct ThermalGovernor::Impl {
         }
     }
 
-    static constexpr std::uint32_t kCouplingRecomputeDepth = 3;
+    /// The deepest propagation a valid policy may ask for.
+    static constexpr std::uint32_t kCouplingRecomputeDepth = 8;
 
     void recompute_domain(ThermalDomainId domain_id) {
         const auto* definition = domains.find(domain_id);
@@ -445,8 +627,13 @@ struct ThermalGovernor::Impl {
     }
 
     void recompute_all_domains() {
-        for (const auto domain_id : domains.all_domain_ids()) {
-            recompute_domain(domain_id);
+        // The second pass sees the refreshed state of every neighbour, so the
+        // outcome does not depend on the order of the domain identities.
+        const int passes = couplings.size() == 0 ? 1 : 2;
+        for (int pass = 0; pass < passes; ++pass) {
+            for (const auto domain_id : domains.all_domain_ids()) {
+                recompute_domain(domain_id);
+            }
         }
     }
 
@@ -472,7 +659,16 @@ struct ThermalGovernor::Impl {
             input.previous_state = previous->second.state;
             input.previous_derating = previous->second.derating;
         }
-
+        // Losing the evidence does not lift a restriction: the domain resumes
+        // from the last state that rested on evidence.
+        const auto resolved = last_resolved.find(definition.id.value());
+        if (resolved != last_resolved.end()) {
+            input.previous_own_state = resolved->second.own_state;
+            if (is_unresolved(input.previous_state) && is_restrictive(resolved->second.state)) {
+                input.previous_state = resolved->second.state;
+                input.previous_derating = resolved->second.derating;
+            }
+        }
         // Capability resolution from the members' declared capabilities.
         CapabilityState temperature_capability = CapabilityState::UNKNOWN;
         CapabilityState throttle_capability = CapabilityState::UNKNOWN;
@@ -530,14 +726,7 @@ struct ThermalGovernor::Impl {
         ThermalEvidence primary;
         if (gathered.has_value()) {
             primary = gathered->evidence;
-            const auto invalidated = invalidated_evidence.find(primary.subject.key());
-            if (invalidated != invalidated_evidence.end()) {
-                input.freshness = FreshnessState::GENERATION_INVALIDATED;
-            } else {
-                const auto age = clock->now() - primary.measured_at;
-                input.freshness = age > policy->freshness.max_age ? FreshnessState::STALE
-                                                                  : FreshnessState::FRESH;
-            }
+            input.freshness = freshness_of(*gathered, *policy);
             input.evidence = &primary;
         } else {
             input.freshness = FreshnessState::UNKNOWN;
@@ -591,8 +780,11 @@ struct ThermalGovernor::Impl {
         recovery.history = &history_for(definition.id);
         recovery.current_epoch = epoch;
         if (input.evidence != nullptr) {
-            recovery.current_boot = input.evidence->worker_boot;
-            recovery.current_device_generation = input.evidence->subject.device_generation;
+            // The run of an aggregate is bound to its first contributor, as
+            // its samples are; a superseded contributor ends the run.
+            const ThermalEvidence& binding = *gathered->contributors.front();
+            recovery.current_boot = binding.worker_boot;
+            recovery.current_device_generation = binding.subject.device_generation;
             recovery.current_domain_generation = input.evidence->domain_generation;
             recovery.evidence_provenance = input.evidence->provenance;
         }
@@ -612,7 +804,21 @@ struct ThermalGovernor::Impl {
             if (neighbour_evaluation == evaluations.end()) {
                 continue;
             }
-            const auto& neighbour_state = neighbour_evaluation->second.state;
+            // A neighbour presses with its own thermal state. Pressure it only
+            // receives is not handed on, so two domains that are coupled to each
+            // other do not hold each other restricted. A neighbour whose
+            // evidence has aged out since it was evaluated is unresolved.
+            ThermalState neighbour_state = neighbour_evaluation->second.own_state;
+            if (!is_unresolved(neighbour_state)) {
+                const auto neighbour_evidence =
+                    gather_domain_evidence(*neighbour_definition, evidence);
+                const ThermalPolicy* neighbour_policy = policy_for(*neighbour_definition);
+                if (!neighbour_evidence.has_value() || neighbour_policy == nullptr ||
+                    freshness_of(*neighbour_evidence, *neighbour_policy) !=
+                        FreshnessState::FRESH) {
+                    neighbour_state = ThermalState::REVALIDATION_REQUIRED;
+                }
+            }
             if (neighbour_state == ThermalState::DERATED ||
                 neighbour_state == ThermalState::THROTTLING ||
                 neighbour_state == ThermalState::CRITICAL ||
@@ -633,7 +839,9 @@ struct ThermalGovernor::Impl {
             entry.depth = depth;
             entry.recovery_eligible = neighbour_evaluation->second.recovery.allowed;
             for (const auto& edge : couplings.edges()) {
-                if (edge.source == neighbour && edge.destination == definition.id) {
+                if ((edge.source == neighbour && edge.destination == definition.id) ||
+                    (!edge.directed && edge.source == definition.id &&
+                     edge.destination == neighbour)) {
                     entry.coupling = edge.type;
                     if (edge.provenance == Provenance::SYNTHETIC) {
                         entry.provenance = Provenance::SYNTHETIC;
@@ -769,16 +977,25 @@ Status ThermalGovernor::register_device(const DeviceRegistration& registration) 
                     "device provenance must be declared explicitly");
     }
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    if (impl_->devices.size() >= impl_->config.max_devices) {
+    const auto existing = impl_->devices.find(registration.device.value());
+    if (existing == impl_->devices.end() &&
+        impl_->devices.size() >= impl_->config.max_devices) {
         return fail(ThermalErrorCode::RESOURCE_EXHAUSTED, "device limit reached");
     }
-    const auto existing = impl_->devices.find(registration.device.value());
     if (existing != impl_->devices.end() &&
         registration.generation.value() < existing->second.generation.value()) {
         return fail(ThermalErrorCode::STALE_DEVICE_GENERATION,
                     "device registration would move the device generation backwards");
     }
     impl_->devices[registration.device.value()] = registration;
+    // Nothing measured on a superseded device generation stays current.
+    for (const auto& [key, record] : impl_->evidence) {
+        if (record.subject.kind == SubjectKind::DEVICE &&
+            record.subject.device == registration.device &&
+            record.subject.device_generation.value() < registration.generation.value()) {
+            impl_->invalidate_evidence(key, record);
+        }
+    }
     Impl::advance(impl_->capability_generation);
     impl_->recompute_all_domains();
     impl_->publish_locked();
@@ -830,10 +1047,12 @@ Status ThermalGovernor::update_thermal_domain(const ThermalDomainDefinition& def
     for (const auto& [key, record] : impl_->evidence) {
         if (record.domain == definition.id &&
             record.domain_generation.value() < definition.generation.value()) {
-            impl_->invalidated_evidence.insert(key);
+            impl_->invalidate_evidence(key, record);
         }
     }
-    impl_->recompute_domain(definition.id);
+    impl_->history_for(definition.id).clear();
+    impl_->recompute_domains_for_subject(
+        SubjectRef::for_domain(definition.id, definition.generation).key());
     Impl::advance(impl_->topology_generation);
     impl_->publish_locked();
     return Status::success();
@@ -851,7 +1070,11 @@ Status ThermalGovernor::register_coupling(const CouplingRelation& relation) {
         return fail(ThermalErrorCode::INVALID_ARGUMENT, "coupling weight must lie in (0, 1]");
     }
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
-    if (impl_->couplings.size() >= impl_->config.max_coupled_edges) {
+    const auto& edges = impl_->couplings.edges();
+    const bool replaces =
+        std::any_of(edges.begin(), edges.end(),
+                    [&relation](const CouplingRelation& edge) { return edge.id == relation.id; });
+    if (!replaces && edges.size() >= impl_->config.max_coupled_edges) {
         return fail(ThermalErrorCode::RESOURCE_EXHAUSTED, "coupling edge limit reached");
     }
     if (impl_->domains.find(relation.source) == nullptr) {
@@ -929,14 +1152,11 @@ void ThermalGovernor::Impl::retire_boot_locked(WorkerId worker, WorkerBootId boo
     //    produced becomes revalidation-required rather than current.
     for (const auto& [key, record] : evidence) {
         if (record.worker == worker && record.worker_boot == boot) {
-            invalidated_evidence.insert(key);
+            // 3. Preserve committed history, but drop the recovery samples of
+            //    the domains this incarnation was a witness for. Domains
+            //    served by other workers keep theirs.
+            invalidate_evidence(key, record);
         }
-    }
-    // 3. Preserve committed history, but drop recovery samples that can no
-    //    longer witness a current incarnation.
-    for (auto& [key, recovery_history] : recovery_histories) {
-        (void)key;
-        recovery_history.invalidate_for_boot(boot);
     }
     // 4. In-flight actions bound to the retired incarnation are classified
     //    honestly rather than optimistically.
@@ -952,8 +1172,8 @@ void ThermalGovernor::Impl::retire_boot_locked(WorkerId worker, WorkerBootId boo
         action.terminal_at = clock->now();
         action.detail = "worker incarnation retired before the outcome was proven";
         action.reasons.add(ThermalReasonCode::EVIDENCE_GENERATION_INVALIDATED);
+        action_baselines.erase(action.id.value());
     }
-    action_baselines.clear();
 }
 
 Status ThermalGovernor::register_worker(WorkerId worker, WorkerBootId boot, Label label) {
@@ -969,7 +1189,12 @@ Status ThermalGovernor::register_worker(WorkerId worker, WorkerBootId boot, Labe
                         "worker boot identity would move backwards");
         }
         if (existing->second.boot == boot) {
-            existing->second.alive = true;
+            // A retired incarnation never returns: the restarted worker comes
+            // back with a new boot identity.
+            if (!existing->second.alive) {
+                return fail(ThermalErrorCode::STALE_WORKER,
+                            "worker boot identity was already retired");
+            }
             existing->second.label = std::move(label);
             impl_->publish_locked();
             return Status::success();
@@ -977,7 +1202,8 @@ Status ThermalGovernor::register_worker(WorkerId worker, WorkerBootId boot, Labe
         // Reincarnation: the previous boot loses every claim it held.
         impl_->retire_boot_locked(worker, existing->second.boot);
     }
-    if (impl_->workers.size() >= impl_->config.max_workers) {
+    if (existing == impl_->workers.end() &&
+        impl_->workers.size() >= impl_->config.max_workers) {
         return fail(ThermalErrorCode::RESOURCE_EXHAUSTED, "worker limit reached");
     }
     WorkerRecord record;
@@ -1002,8 +1228,10 @@ Status ThermalGovernor::worker_heartbeat(WorkerId worker, WorkerBootId boot) {
     if (!(it->second.boot == boot)) {
         return fail(ThermalErrorCode::STALE_WORKER, "heartbeat carries a stale worker boot");
     }
+    if (!it->second.alive) {
+        return fail(ThermalErrorCode::STALE_WORKER, "heartbeat from a retired worker");
+    }
     it->second.last_seen_at = impl_->clock->now();
-    it->second.alive = true;
     return Status::success();
 }
 
@@ -1041,6 +1269,10 @@ Result<EvidenceReceipt> ThermalGovernor::publish_impl(const ThermalEvidence& inc
                                             "runtime is shutting down");
     }
 
+    if (incoming.measured_at > impl_->clock->now()) {
+        return fail_result<EvidenceReceipt>(ThermalErrorCode::INVALID_ARGUMENT,
+                                            "evidence claims a measurement time in the future");
+    }
     // Coordinator epoch fence.
     if (!(incoming.coordinator_epoch == impl_->epoch)) {
         return fail_result<EvidenceReceipt>(ThermalErrorCode::STALE_EPOCH,
@@ -1111,6 +1343,7 @@ Result<EvidenceReceipt> ThermalGovernor::publish_impl(const ThermalEvidence& inc
                 receipt.comparison = comparison;
                 receipt.telemetry_generation = held->second.telemetry_generation;
                 receipt.accepted = false;
+                receipt.history_unsaved = impl_->sequence != impl_->saved_sequence;
                 return receipt;
             }
             case EvidenceComparison::CONFLICTING_DUPLICATE:
@@ -1129,8 +1362,14 @@ Result<EvidenceReceipt> ThermalGovernor::publish_impl(const ThermalEvidence& inc
                 return fail_result<EvidenceReceipt>(ThermalErrorCode::STALE_TELEMETRY,
                                                     "telemetry generation moved backwards");
             }
+        } else if (incoming.measured_at < held->second.measured_at) {
+            // Two incarnations do not share a numbering, but the measurement
+            // time still orders what they saw.
+            return fail_result<EvidenceReceipt>(ThermalErrorCode::STALE_TELEMETRY,
+                                                "evidence predates the observation already held");
         }
     }
+
 
     impl_->conflicted_subjects.erase(incoming.subject.device.value());
     impl_->invalidated_evidence.erase(key);
@@ -1158,22 +1397,35 @@ Result<EvidenceReceipt> ThermalGovernor::publish_impl(const ThermalEvidence& inc
         if (definition == nullptr) {
             continue;
         }
-        RecoverySample sample;
-        sample.evidence_id = incoming.evidence_id;
-        sample.temperature = incoming.temperature;
-        sample.at = incoming.measured_at;
-        sample.worker = incoming.worker;
-        sample.worker_boot = incoming.worker_boot;
-        sample.coordinator_epoch = incoming.coordinator_epoch;
-        sample.device_generation = incoming.subject.device_generation;
-        sample.domain_generation = definition->generation;
-        sample.telemetry_generation = incoming.telemetry_generation;
-        sample.provenance = incoming.provenance;
-        sample.admissible = incoming.integrity == IntegrityStatus::OK;
-        if (incoming.throttle.has_value()) {
-            sample.throttle_class = incoming.throttle->classification;
+        // A sample witnesses the temperature that governs the domain. A
+        // subject the domain does not rest on witnesses nothing for it, and
+        // one cool member does not speak for a hot one.
+        const auto gathered = gather_domain_evidence(*definition, impl_->evidence);
+        const ThermalPolicy* policy = impl_->policy_for(*definition);
+        const ThermalEvidence* stored = &impl_->evidence[key];
+        if (gathered.has_value() && policy != nullptr &&
+            std::find(gathered->contributors.begin(), gathered->contributors.end(), stored) !=
+                gathered->contributors.end()) {
+            const ThermalEvidence& binding = *gathered->contributors.front();
+            RecoverySample sample;
+            sample.evidence_id = incoming.evidence_id;
+            sample.temperature = gathered->evidence.temperature;
+            sample.at = incoming.measured_at;
+            sample.worker = incoming.worker;
+            sample.worker_boot = policy->recovery.require_same_worker_boot ? binding.worker_boot
+                                                                          : incoming.worker_boot;
+            sample.coordinator_epoch = incoming.coordinator_epoch;
+            sample.device_generation = binding.subject.device_generation;
+            sample.domain_generation = definition->generation;
+            sample.telemetry_generation = incoming.telemetry_generation;
+            sample.provenance = gathered->evidence.provenance;
+            sample.admissible = incoming.integrity == IntegrityStatus::OK &&
+                                impl_->freshness_of(*gathered, *policy) == FreshnessState::FRESH;
+            if (gathered->evidence.throttle.has_value()) {
+                sample.throttle_class = gathered->evidence.throttle->classification;
+            }
+            impl_->history_for(domain_id).push(sample);
         }
-        impl_->history_for(domain_id).push(sample);
         impl_->recompute_domain(domain_id);
     }
 
@@ -1205,6 +1457,7 @@ Result<EvidenceReceipt> ThermalGovernor::publish_impl(const ThermalEvidence& inc
     receipt.telemetry_generation = incoming.telemetry_generation;
     receipt.accepted = true;
     receipt.affected_domains = affected;
+    receipt.history_unsaved = impl_->sequence != impl_->saved_sequence;
     return receipt;
 }
 
@@ -1451,8 +1704,12 @@ Result<ThermalAdmissionResult> ThermalGovernor::evaluate_admission(
     return result;
 }
 
+// Every query answers for now: evidence ages between publications, so the
+// domain is evaluated again before its state is reported.
+
 Result<HeadroomBreakdown> ThermalGovernor::query_headroom(ThermalDomainId domain) const {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    impl_->recompute_domain(domain);
     const auto it = impl_->evaluations.find(domain.value());
     if (it == impl_->evaluations.end()) {
         return fail_result<HeadroomBreakdown>(ThermalErrorCode::UNKNOWN_DOMAIN,
@@ -1468,6 +1725,7 @@ Result<ThermalEnvelope> ThermalGovernor::query_envelope(ThermalDomainId domain) 
         return fail_result<ThermalEnvelope>(ThermalErrorCode::UNKNOWN_DOMAIN,
                                             "thermal domain is not registered");
     }
+    impl_->recompute_domain(domain);
     const auto it = impl_->evaluations.find(domain.value());
     if (it == impl_->evaluations.end()) {
         return fail_result<ThermalEnvelope>(ThermalErrorCode::REVALIDATION_REQUIRED,
@@ -1482,6 +1740,7 @@ Result<ThermalState> ThermalGovernor::query_state(ThermalDomainId domain) const 
         return fail_result<ThermalState>(ThermalErrorCode::UNKNOWN_DOMAIN,
                                          "thermal domain is not registered");
     }
+    impl_->recompute_domain(domain);
     const auto it = impl_->evaluations.find(domain.value());
     if (it == impl_->evaluations.end()) {
         return fail_result<ThermalState>(ThermalErrorCode::REVALIDATION_REQUIRED,
@@ -1502,6 +1761,7 @@ Result<RecoveryAssessment> ThermalGovernor::evaluate_recovery(ThermalDomainId do
         return fail_result<RecoveryAssessment>(ThermalErrorCode::UNKNOWN_POLICY,
                                                "no policy is registered for this domain");
     }
+    impl_->recompute_domain(domain);
     const auto evaluation = impl_->evaluations.find(domain.value());
     if (evaluation == impl_->evaluations.end()) {
         return fail_result<RecoveryAssessment>(ThermalErrorCode::REVALIDATION_REQUIRED,
@@ -1544,6 +1804,10 @@ Result<ActionId> ThermalGovernor::authorize_mitigation(ThermalDomainId domain,
                                                        MitigationIntentRecord record,
                                                        std::string rationale) {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    if (impl_->stopping.load()) {
+        return fail_result<ActionId>(ThermalErrorCode::REVALIDATION_REQUIRED,
+                                     "runtime is shutting down");
+    }
     const auto* definition = impl_->domains.find(domain);
     if (definition == nullptr) {
         return fail_result<ActionId>(ThermalErrorCode::UNKNOWN_DOMAIN,
@@ -1562,10 +1826,7 @@ Result<ActionId> ThermalGovernor::authorize_mitigation(ThermalDomainId domain,
         return fail_result<ActionId>(ThermalErrorCode::ACTION_INFEASIBLE,
                                      "policy does not permit this mitigation intent");
     }
-    if (impl_->actions.size() >= impl_->config.max_actions) {
-        return fail_result<ActionId>(ThermalErrorCode::RESOURCE_EXHAUSTED,
-                                     "action queue limit reached");
-    }
+
 
     auto evaluation = impl_->evaluate_locked(*definition);
     if (!evaluation.has_value()) {
@@ -1581,7 +1842,17 @@ Result<ActionId> ThermalGovernor::authorize_mitigation(ThermalDomainId domain,
         return fail_result<ActionId>(ThermalErrorCode::CAPABILITY_UNSUPPORTED,
                                      "unsupported thermal evidence cannot authorise restoration");
     }
-
+    // The envelope names the intents this state prohibits; none of them is
+    // authorised, whatever the policy mask permits in general.
+    const auto& prohibited = evaluation.value().prohibited_intents;
+    if (std::find(prohibited.begin(), prohibited.end(), record.intent) != prohibited.end()) {
+        return fail_result<ActionId>(ThermalErrorCode::ACTION_INFEASIBLE,
+                                     "the current thermal state prohibits this mitigation intent");
+    }
+    if (!impl_->reserve_action()) {
+        return fail_result<ActionId>(ThermalErrorCode::RESOURCE_EXHAUSTED,
+                                     "action queue limit reached");
+    }
     Impl::advance(impl_->action_generation);
     ThermalAction action;
     action.id = ActionId{StrongId<ActionIdTag>{impl_->action_generation.value()}};
@@ -1667,6 +1938,10 @@ Result<ThermalAction> ThermalGovernor::get_action(ActionId id) const {
 
 Result<ActionLifecycle> ThermalGovernor::record_action_dispatch(ActionId id) {
     std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    if (impl_->stopping.load()) {
+        return fail_result<ActionLifecycle>(ThermalErrorCode::REVALIDATION_REQUIRED,
+                                            "runtime is shutting down");
+    }
     const auto it = impl_->actions.find(id.value());
     if (it == impl_->actions.end()) {
         return fail_result<ActionLifecycle>(ThermalErrorCode::UNKNOWN_ACTION,
@@ -1683,29 +1958,27 @@ Result<ActionLifecycle> ThermalGovernor::record_action_dispatch(ActionId id) {
     }
 
     // Revalidate immediately before dispatch. A stale plan must not execute.
-    AuthoritySnapshot current;
-    current.coordinator_epoch = impl_->epoch;
-    current.action_generation = impl_->action_generation;
-    current.policy_generation = impl_->policy_generation;
     const auto* definition = impl_->domains.find(action.authority.domain);
-    current.domain_generation =
-        definition != nullptr ? definition->generation : ThermalDomainGeneration{};
-    current.topology_generation = impl_->topology_generation;
-    current.capability_generation = impl_->capability_generation;
-    const auto evaluation = impl_->evaluations.find(action.authority.domain.value());
-    if (evaluation != impl_->evaluations.end()) {
-        current.telemetry_generation = evaluation->second.telemetry_generation;
+    if (definition == nullptr) {
+        return fail_result<ActionLifecycle>(ThermalErrorCode::UNKNOWN_DOMAIN,
+                                            "action thermal domain is no longer registered");
     }
-    // The current worker incarnation and device generation are read from the
-    // evidence the runtime actually holds, never from the plan itself.
-    if (const auto gathered = gather_domain_evidence(*definition, impl_->evidence);
-        gathered.has_value()) {
-        current.worker_boot = gathered->evidence.worker_boot;
-        current.device_generation = gathered->evidence.subject.device_generation;
-        current.telemetry_generation = gathered->evidence.telemetry_generation;
+    auto revalidated = revalidate_action_authority(
+        action.authority, impl_->current_authority(action.authority, *definition));
+    if (revalidated.ok()) {
+        // The thermal state may have moved since the plan was made: an intent
+        // it prohibits now is not executed either.
+        const auto evaluation = impl_->evaluate_locked(*definition);
+        if (!evaluation.has_value()) {
+            return fail_result<ActionLifecycle>(evaluation.error().code,
+                                                evaluation.error().detail);
+        }
+        const auto& prohibited = evaluation.value().prohibited_intents;
+        if (std::find(prohibited.begin(), prohibited.end(), action.intent) != prohibited.end()) {
+            revalidated = fail(ThermalErrorCode::ACTION_INFEASIBLE,
+                               "the current thermal state prohibits this mitigation intent");
+        }
     }
-
-    auto revalidated = revalidate_action_authority(action.authority, current);
     if (!revalidated.ok()) {
         action.lifecycle = ActionLifecycle::SUPERSEDED;
         action.terminal_at = impl_->clock->now();
@@ -1756,9 +2029,9 @@ Result<ActionLifecycle> ThermalGovernor::record_action_ack(const ActionAck& ack)
     }
     if (action.lifecycle == ActionLifecycle::ACKNOWLEDGED ||
         action.lifecycle == ActionLifecycle::VERIFYING) {
-        // An identical repeat acknowledgement is idempotent; a divergent one
-        // is an explicit conflict.
-        if (ack.accepted == (action.detail.find("rejected") == std::string::npos)) {
+        // Only an accepted acknowledgement leads here, so a repeat of it is
+        // idempotent and a rejection is an explicit conflict.
+        if (ack.accepted) {
             return action.lifecycle;
         }
         return fail_result<ActionLifecycle>(
@@ -1818,6 +2091,11 @@ Result<ActionLifecycle> ThermalGovernor::record_action_result(const ActionResult
         return fail_result<ActionLifecycle>(ThermalErrorCode::STALE_DOMAIN_GENERATION,
                                             "result carries a stale domain generation");
     }
+    // A settled action keeps its outcome, whatever arrives late.
+    if (is_terminal(action.lifecycle)) {
+        return fail_result<ActionLifecycle>(ThermalErrorCode::ACTION_SUPERSEDED,
+                                            "action has already reached a terminal state");
+    }
     // A result that echoes a superseded generation is stale, and a result
     // that arrives after the governing policy itself advanced can no longer
     // commit against the decision it was authorised under.
@@ -1837,10 +2115,6 @@ Result<ActionLifecycle> ThermalGovernor::record_action_result(const ActionResult
         return fail_result<ActionLifecycle>(
             ThermalErrorCode::STALE_POLICY,
             "action result arrived after the thermal policy generation advanced");
-    }
-    if (is_terminal(action.lifecycle)) {
-        return fail_result<ActionLifecycle>(ThermalErrorCode::ACTION_SUPERSEDED,
-                                            "action has already reached a terminal state");
     }
     if (action.lifecycle == ActionLifecycle::VERIFYING) {
         return action.lifecycle;
@@ -1892,10 +2166,7 @@ Result<ActionVerification> ThermalGovernor::verify_action(ActionId id,
         return fail_result<ActionVerification>(ThermalErrorCode::ACTION_INFEASIBLE,
                                                "action is not awaiting verification");
     }
-    if (impl_->verifications.size() >= impl_->config.max_verifications) {
-        return fail_result<ActionVerification>(ThermalErrorCode::RESOURCE_EXHAUSTED,
-                                               "verification record limit reached");
-    }
+
 
     const auto* definition = impl_->domains.find(action.authority.domain);
     if (definition == nullptr) {
@@ -1919,28 +2190,25 @@ Result<ActionVerification> ThermalGovernor::verify_action(ActionId id,
     input.action = &action;
     input.before = baseline->second;
     input.after = after.value();
-    input.current.coordinator_epoch = impl_->epoch;
-    input.current.domain_generation = definition->generation;
-    input.current.device_generation = action.authority.device_generation;
-    input.current.worker_boot = action.authority.worker_boot;
-    input.current.policy_generation = impl_->policy_generation;
-    input.current.topology_generation = impl_->topology_generation;
-    input.current.capability_generation = impl_->capability_generation;
-    input.current.action_generation = impl_->action_generation;
+    input.current = impl_->current_authority(action.authority, *definition);
     input.current.telemetry_generation = after.value().telemetry_generation;
-    input.verification_policy_generation = impl_->policy_generation;
-    const std::string domain_key =
-        SubjectRef::for_domain(definition->id, definition->generation).key();
-    const bool domain_invalidated =
-        impl_->invalidated_evidence.find(domain_key) != impl_->invalidated_evidence.end();
-    input.freshness =
-        domain_invalidated ? FreshnessState::GENERATION_INVALIDATED : FreshnessState::FRESH;
+    const ThermalPolicy* policy = impl_->policy_for(*definition);
+    const auto gathered = gather_domain_evidence(*definition, impl_->evidence);
+    if (policy != nullptr) {
+        input.verification_policy_generation = policy->generation;
+        input.improvement_epsilon = policy->verification.improvement_epsilon;
+        if (gathered.has_value()) {
+            input.freshness = impl_->freshness_of(*gathered, *policy);
+        }
+    }
     input.now = impl_->clock->now();
     // Fresh evidence means an observation taken after the mitigation was
     // dispatched. A reading that predates the dispatch cannot prove effect,
-    // and an ACKNOWLEDGED instruction is not an EFFECTIVE one.
-    input.fresh_evidence = input.freshness == FreshnessState::FRESH &&
-                           fresh.measured_at > action.dispatched_at;
+    // and an ACKNOWLEDGED instruction is not an EFFECTIVE one. It is the
+    // reading that governs the domain of the action that counts, not whichever
+    // observation was handed in.
+    input.fresh_evidence = input.freshness == FreshnessState::FRESH && gathered.has_value() &&
+                           gathered->evidence.measured_at > action.dispatched_at;
     input.secondary_hard_violation =
         after.value().state == ThermalState::CRITICAL &&
         baseline->second.state != ThermalState::CRITICAL;
@@ -1958,8 +2226,15 @@ Result<ActionVerification> ThermalGovernor::verify_action(ActionId id,
     action.verification_telemetry_generation = record.telemetry_generation;
     if (is_terminal(action.lifecycle)) {
         action.terminal_at = impl_->clock->now();
+        impl_->action_baselines.erase(id.value());
     }
-    impl_->verifications.push_back(record);
+    // The record is bounded like the history: the oldest one leaves.
+    if (impl_->config.max_verifications != 0) {
+        while (impl_->verifications.size() >= impl_->config.max_verifications) {
+            impl_->verifications.erase(impl_->verifications.begin());
+        }
+        impl_->verifications.push_back(record);
+    }
     impl_->record_transition(definition->id, definition->generation, after.value());
     impl_->publish_locked();
     return record;
@@ -1973,8 +2248,9 @@ Result<CancellationResult> ThermalGovernor::cancel_action(ActionId id, std::stri
                                                "action is not registered");
     }
     ThermalAction& action = it->second;
-    action.detail = std::move(reason);
-
+    if (!is_terminal(action.lifecycle)) {
+        action.detail = std::move(reason);
+    }
     switch (action.lifecycle) {
         case ActionLifecycle::PLANNED:
         case ActionLifecycle::AUTHORIZED:
@@ -2087,6 +2363,7 @@ Result<Explanation> ThermalGovernor::explain_admission(
 // ---------------------------------------------------------------------------
 
 Status ThermalGovernor::persist() {
+    std::lock_guard<std::mutex> persist_lock(impl_->persist_mutex);
     DurableState durable;
     std::string path;
     {
@@ -2133,9 +2410,15 @@ Status ThermalGovernor::persist() {
         durable.verifications = impl_->verifications;
     }
 
-    // Persistence I/O happens outside the state lock.
+    // Persistence I/O happens outside the state lock; persist_mutex only keeps
+    // two saves in the order of their captures.
     DurableStore store(path, impl_->config.persistence_limits);
-    return store.save(durable);
+    auto saved = store.save(durable);
+    if (saved.ok()) {
+        std::lock_guard<std::mutex> lock(impl_->state_mutex);
+        impl_->saved_sequence = durable.sequence;
+    }
+    return saved;
 }
 
 Status ThermalGovernor::load_durable() {
@@ -2153,16 +2436,70 @@ Status ThermalGovernor::load_durable() {
 
     DurableStore store(path, limits);
     if (!store.exists()) {
-        return Status::success();
+        // The first epoch is recorded before anything is served under it.
+        return persist();
     }
     auto loaded = store.load();
     if (!loaded.has_value()) {
         return Status(loaded.error());
     }
-
-    std::lock_guard<std::mutex> lock(impl_->state_mutex);
     const DurableState& durable = loaded.value().state;
+    auto restored = restore_durable(durable);
+    if (!restored.ok()) {
+        return restored;
+    }
+    // The new epoch is durable before it is used, so no later restart can
+    // hand it out a second time.
+    return persist();
+}
 
+Status ThermalGovernor::restore_durable(const DurableState& durable) {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    // The topology is rebuilt aside first, so a file that cannot be restored
+    // changes nothing. Parents and children are linked once every domain is
+    // present: they may be stored in any order and point at each other.
+    DomainRegistry domains = impl_->domains;
+    for (ThermalDomainDefinition definition : durable.domains) {
+        definition.parent.reset();
+        definition.children.clear();
+        auto status = domains.add(definition);
+        if (!status.ok()) {
+            return fail(ThermalErrorCode::PERSISTENCE_CORRUPT,
+                        "persisted thermal domain could not be restored: " +
+                            status.error().detail);
+        }
+    }
+    for (const auto& definition : durable.domains) {
+        const auto known = [&domains, &definition](ThermalDomainId id) {
+            return !(id == definition.id) && domains.find(id) != nullptr;
+        };
+        if ((definition.parent.has_value() && !known(*definition.parent)) ||
+            !std::all_of(definition.children.begin(), definition.children.end(), known)) {
+            return fail(ThermalErrorCode::PERSISTENCE_CORRUPT,
+                        "persisted thermal domain references an unknown parent or child");
+        }
+        ThermalDomainDefinition* target = domains.find_mutable(definition.id);
+        target->parent = definition.parent;
+        target->children = definition.children;
+    }
+    CouplingGraph couplings = impl_->couplings;
+    for (const auto& coupling : durable.couplings) {
+        if (domains.find(coupling.source) == nullptr ||
+            domains.find(coupling.destination) == nullptr) {
+            return fail(ThermalErrorCode::PERSISTENCE_CORRUPT,
+                        "persisted coupling references an unknown thermal domain");
+        }
+        couplings.add(coupling);
+    }
+    // A restart advances the persisted coordinator epoch.
+    CoordinatorEpoch epoch = impl_->epoch;
+    Impl::observe(epoch, durable.coordinator_epoch);
+    Impl::advance(epoch);
+    if (!epoch.is_valid()) {
+        return fail(ThermalErrorCode::RESOURCE_EXHAUSTED, "coordinator epochs are exhausted");
+    }
+    impl_->domains = std::move(domains);
+    impl_->couplings = std::move(couplings);
     for (const auto& policy : durable.policies) {
         impl_->policies[policy.id.value()] = policy;
     }
@@ -2186,23 +2523,18 @@ Status ThermalGovernor::load_durable() {
         Impl::advance(impl_->capability_generation);
     }
     for (const auto& definition : durable.domains) {
-        auto status = impl_->domains.add(definition);
-        if (!status.ok()) {
-            return fail(ThermalErrorCode::PERSISTENCE_CORRUPT,
-                        "persisted thermal domain could not be restored: " +
-                            status.error().detail);
-        }
         impl_->history_for(definition.id).set_capacity(impl_->config.max_recovery_samples);
     }
-    for (const auto& coupling : durable.couplings) {
-        if (impl_->domains.find(coupling.source) == nullptr ||
-            impl_->domains.find(coupling.destination) == nullptr) {
-            return fail(ThermalErrorCode::PERSISTENCE_CORRUPT,
-                        "persisted coupling references an unknown thermal domain");
-        }
-        impl_->couplings.add(coupling);
-    }
     impl_->history = durable.transitions;
+    // A domain that was restricted when the coordinator stopped is still
+    // restricted when evidence returns.
+    impl_->last_resolved.clear();
+    for (const auto& record : durable.transitions) {
+        if (!is_unresolved(record.to)) {
+            impl_->last_resolved[record.domain.value()] =
+                Impl::ResolvedState{record.to, record.derating_to, record.to};
+        }
+    }
     for (const auto& action : durable.actions) {
         ThermalAction restored = action;
         if (!is_terminal(restored.lifecycle)) {
@@ -2212,12 +2544,19 @@ Status ThermalGovernor::load_durable() {
             restored.detail = "coordinator restarted before the action outcome was proven";
         }
         impl_->actions[restored.id.value()] = restored;
+        // Identities continue behind the restored ones, so a new action never
+        // takes the place of a recorded one.
+        Impl::observe(impl_->action_generation, restored.generation);
+        Impl::observe(impl_->action_generation,
+                      ActionGeneration{StrongId<ActionGenerationTag>{restored.id.value()}});
     }
     impl_->verifications = durable.verifications;
+    for (const auto& verification : durable.verifications) {
+        Impl::observe(impl_->verification_generation, verification.generation);
+    }
 
-    // A restart advances the coordinator epoch. Live thermal authority does
-    // not survive it.
-    Impl::advance(impl_->epoch);
+    // Live thermal authority does not survive the restart.
+    impl_->epoch = epoch;
     impl_->action_baselines.clear();
 
     // Dynamic thermal evidence is deliberately discarded: no observation
@@ -2245,8 +2584,15 @@ Status ThermalGovernor::load_durable() {
 // ---------------------------------------------------------------------------
 
 Status ThermalGovernor::shutdown() {
+    std::lock_guard<std::mutex> shutdown_lock(impl_->shutdown_mutex);
     if (impl_->stopping.exchange(true)) {
-        return Status::success();
+        // A repeated shutdown succeeds once the state is saved, not before.
+        if (impl_->shutdown_complete || impl_->config.durable_path.empty()) {
+            return Status::success();
+        }
+        auto repeated = persist();
+        impl_->shutdown_complete = repeated.ok();
+        return repeated;
     }
     {
         std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -2281,6 +2627,7 @@ Status ThermalGovernor::shutdown() {
     if (!impl_->config.durable_path.empty()) {
         result = persist();
     }
+    impl_->shutdown_complete = result.ok();
     SocketRuntime::release();
     return result;
 }

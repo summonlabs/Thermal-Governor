@@ -66,16 +66,19 @@ std::vector<std::pair<ThermalDomainId, std::uint32_t>> CouplingGraph::reachable_
             continue;
         }
         for (const auto& edge : edges_) {
-            if (!(edge.source == current)) {
+            // An undirected coupling carries pressure both ways.
+            const bool reversed = !edge.directed && edge.destination == current;
+            if (!(edge.source == current) && !reversed) {
                 continue;
             }
+            const ThermalDomainId next = edge.source == current ? edge.destination : edge.source;
             const std::uint32_t next_depth = depth + 1;
-            const auto it = best.find(edge.destination);
+            const auto it = best.find(next);
             if (it != best.end() && it->second <= next_depth) {
                 continue;
             }
-            best[edge.destination] = next_depth;
-            frontier.emplace(edge.destination, next_depth);
+            best[next] = next_depth;
+            frontier.emplace(next, next_depth);
         }
     }
 
@@ -115,16 +118,19 @@ std::vector<std::pair<ThermalDomainId, std::uint32_t>> CouplingGraph::incoming_r
             continue;
         }
         for (const auto& edge : edges_) {
-            if (!(edge.destination == current)) {
+            const bool reversed = !edge.directed && edge.source == current;
+            if (!(edge.destination == current) && !reversed) {
                 continue;
             }
+            const ThermalDomainId next =
+                edge.destination == current ? edge.source : edge.destination;
             const std::uint32_t next_depth = depth + 1;
-            const auto it = best.find(edge.source);
+            const auto it = best.find(next);
             if (it != best.end() && it->second <= next_depth) {
                 continue;
             }
-            best[edge.source] = next_depth;
-            frontier.emplace(edge.source, next_depth);
+            best[next] = next_depth;
+            frontier.emplace(next, next_depth);
         }
     }
 

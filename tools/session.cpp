@@ -5,10 +5,13 @@
 #include "session.hpp"
 
 #include <cerrno>
+#include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <system_error>
 
 namespace thermal_governor::tools {
 namespace {
@@ -95,16 +98,14 @@ bool write_ready_file(const std::string& path, const std::string& content) {
 }
 
 bool parse_u64(const std::string& text, std::uint64_t& out) {
-    if (text.empty()) {
+    // Digits only: a sign or a blank is malformed, not wrapped or skipped.
+    std::uint64_t value = 0;
+    const char* const last = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), last, value);
+    if (parsed.ec != std::errc{} || parsed.ptr != last) {
         return false;
     }
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long value = std::strtoull(text.c_str(), &end, 10);
-    if (errno != 0 || end == nullptr || *end != '\0') {
-        return false;
-    }
-    out = static_cast<std::uint64_t>(value);
+    out = value;
     return true;
 }
 
@@ -115,7 +116,7 @@ bool parse_double(const std::string& text, double& out) {
     errno = 0;
     char* end = nullptr;
     const double value = std::strtod(text.c_str(), &end);
-    if (errno != 0 || end == nullptr || *end != '\0') {
+    if (errno != 0 || end != text.c_str() + text.size() || !std::isfinite(value)) {
         return false;
     }
     out = value;

@@ -15,6 +15,29 @@ namespace {
     return Status::failure(code, std::move(detail));
 }
 
+/// What the declared aggregation rule needs from the members. A definition is
+/// held to it when it is registered, updated and restored alike.
+[[nodiscard]] Status check_aggregation_rule(const ThermalDomainDefinition& definition) {
+    if (definition.aggregation == AggregationRule::CONFIGURED_WEIGHTED_RULE) {
+        for (const auto& member : definition.members) {
+            if (!(member.weight > 0.0) || !std::isfinite(member.weight)) {
+                return fail(ThermalErrorCode::INVALID_ARGUMENT,
+                            "weighted aggregation requires strictly positive finite weights");
+            }
+        }
+    }
+    if (definition.aggregation == AggregationRule::NODE_SENSOR_GOVERNS) {
+        const bool has_node_member =
+            std::any_of(definition.members.begin(), definition.members.end(),
+                        [](const DomainMember& m) { return m.subject.kind == SubjectKind::NODE; });
+        if (!has_node_member) {
+            return fail(ThermalErrorCode::INVALID_ARGUMENT,
+                        "NODE_SENSOR_GOVERNS requires at least one node member");
+        }
+    }
+    return Status::success();
+}
+
 }  // namespace
 
 Status DomainRegistry::add(const ThermalDomainDefinition& definition) {
@@ -54,22 +77,8 @@ Status DomainRegistry::add(const ThermalDomainDefinition& definition) {
             return fail(ThermalErrorCode::UNKNOWN_DOMAIN, "thermal domain child is not registered");
         }
     }
-    if (definition.aggregation == AggregationRule::CONFIGURED_WEIGHTED_RULE) {
-        for (const auto& member : definition.members) {
-            if (!(member.weight > 0.0) || !std::isfinite(member.weight)) {
-                return fail(ThermalErrorCode::INVALID_ARGUMENT,
-                            "weighted aggregation requires strictly positive finite weights");
-            }
-        }
-    }
-    if (definition.aggregation == AggregationRule::NODE_SENSOR_GOVERNS) {
-        const bool has_node_member =
-            std::any_of(definition.members.begin(), definition.members.end(),
-                        [](const DomainMember& m) { return m.subject.kind == SubjectKind::NODE; });
-        if (!has_node_member) {
-            return fail(ThermalErrorCode::INVALID_ARGUMENT,
-                        "NODE_SENSOR_GOVERNS requires at least one node member");
-        }
+    if (auto rule = check_aggregation_rule(definition); !rule.ok()) {
+        return rule;
     }
 
     definitions_.emplace(definition.id.value(), definition);
@@ -114,6 +123,9 @@ Status DomainRegistry::update(const ThermalDomainDefinition& definition) {
         }
     }
 
+    if (auto rule = check_aggregation_rule(definition); !rule.ok()) {
+        return rule;
+    }
     it->second = definition;
     rebuild_membership();
     bump_topology_generation();

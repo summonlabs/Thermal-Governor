@@ -69,7 +69,7 @@ Result<ActionVerification> verify_action(const VerificationInput& input) {
     out.policy_generation = input.verification_policy_generation;
     out.coordinator_epoch = input.current.coordinator_epoch;
 
-    const double epsilon = 0.5;
+    const double epsilon = input.improvement_epsilon.value();
     const bool improved = out.delta.value() < -epsilon;
     const bool worsened = out.delta.value() > epsilon;
 
@@ -89,6 +89,11 @@ Result<ActionVerification> verify_action(const VerificationInput& input) {
         out.outcome = VerificationOutcome::SECONDARY_VIOLATION_CREATED;
         out.resulting_lifecycle = ActionLifecycle::WORSENED;
         out.reasons.add(ThermalReasonCode::EVIDENCE_CONFLICT);
+    } else if (is_unresolved(input.before.state)) {
+        // Nothing was measured when the action was planned, so there is
+        // nothing to compare the reading with.
+        out.outcome = VerificationOutcome::OUTCOME_UNKNOWN;
+        out.resulting_lifecycle = ActionLifecycle::OUTCOME_UNKNOWN;
     } else if (derating_tightened || worsened) {
         out.outcome = VerificationOutcome::THERMAL_STATE_WORSENED;
         out.resulting_lifecycle = ActionLifecycle::WORSENED;

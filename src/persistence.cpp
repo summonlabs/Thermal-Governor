@@ -16,7 +16,9 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
 #include <cstdio>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -83,28 +85,6 @@ template <class Enum>
                             "persisted temperature is out of range"};
     }
     return *parsed;
-}
-
-void write_string_vector(Writer& writer, const std::vector<std::string>& values) {
-    writer.u32(static_cast<std::uint32_t>(values.size()));
-    for (const auto& value : values) {
-        writer.text(value);
-    }
-}
-
-std::vector<std::string> read_string_vector(Reader& reader, std::size_t max_count,
-                                            std::size_t max_string) {
-    std::vector<std::string> out;
-    const std::uint32_t count = reader.u32();
-    if (!reader.ok() || count > max_count) {
-        reader.fail();
-        return out;
-    }
-    out.reserve(count);
-    for (std::uint32_t i = 0; i < count; ++i) {
-        out.push_back(reader.text(max_string));
-    }
-    return out;
 }
 
 // --- Record codecs --------------------------------------------------------
@@ -1151,6 +1131,35 @@ Result<PersistenceLoadResult> decode_durable_state(const std::vector<std::uint8_
     return result;
 }
 
+#ifdef _WIN32
+namespace {
+
+/// How often a file another process holds for a moment is tried again. The
+/// bound counts attempts, so a process that gets little time is not cut short.
+constexpr int kFileAttempts = 200;
+constexpr DWORD kFileWaitMs = 5;
+
+[[nodiscard]] bool is_transient(DWORD error) {
+    return error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION ||
+           error == ERROR_LOCK_VIOLATION;
+}
+
+[[nodiscard]] HANDLE open_patiently(const std::wstring& path, DWORD access, DWORD share,
+                                    DWORD disposition) {
+    for (int attempt = 1;; ++attempt) {
+        const HANDLE file = ::CreateFileW(path.c_str(), access, share, nullptr, disposition,
+                                          FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE || !is_transient(::GetLastError()) ||
+            attempt >= kFileAttempts) {
+            return file;
+        }
+        ::Sleep(kFileWaitMs);
+    }
+}
+
+}  // namespace
+#endif
+
 Status DurableStore::atomic_replace(const std::string& temp_path, const std::string& target_path) {
 #ifdef _WIN32
     const auto to_wide = [](const std::string& text) {
@@ -1167,28 +1176,42 @@ Status DurableStore::atomic_replace(const std::string& temp_path, const std::str
     const std::wstring wide_temp = to_wide(temp_path);
     const std::wstring wide_target = to_wide(target_path);
 
-    if (::ReplaceFileW(wide_target.c_str(), wide_temp.c_str(), nullptr,
-                       REPLACEFILE_IGNORE_MERGE_ERRORS, nullptr, nullptr) != 0) {
-        return Status::success();
+    // One rename replaces the target, so a crash leaves the old file or the new
+    // one. ReplaceFileW moves the old file aside first and can leave neither.
+    // A reader, a virus scanner or an indexer that has a file open for a moment
+    // makes the rename fail; that is waited out for a bounded time.
+    for (int attempt = 1;; ++attempt) {
+        if (::MoveFileExW(wide_temp.c_str(), wide_target.c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            return Status::success();
+        }
+        const DWORD error = ::GetLastError();
+        const DWORD attributes = ::GetFileAttributesW(wide_target.c_str());
+        const bool refused_for_good =
+            attributes != INVALID_FILE_ATTRIBUTES &&
+            (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+        if (!is_transient(error) || refused_for_good || attempt >= kFileAttempts) {
+            return Status::failure(ThermalErrorCode::PERSISTENCE_IO,
+                                   "MoveFileExW failed with error " +
+                                       std::to_string(static_cast<unsigned long>(error)));
+        }
+        ::Sleep(kFileWaitMs);
     }
-    const DWORD replace_error = ::GetLastError();
-    if (replace_error != ERROR_FILE_NOT_FOUND && replace_error != ERROR_PATH_NOT_FOUND) {
-        return Status::failure(ThermalErrorCode::PERSISTENCE_IO,
-                               "ReplaceFileW failed with error " +
-                                   std::to_string(static_cast<unsigned long>(replace_error)));
-    }
-    if (::MoveFileExW(wide_temp.c_str(), wide_target.c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
-        return Status::success();
-    }
-    return Status::failure(ThermalErrorCode::PERSISTENCE_IO,
-                           "MoveFileExW failed with error " +
-                               std::to_string(static_cast<unsigned long>(::GetLastError())));
 #else
-    if (::rename(temp_path.c_str(), target_path.c_str()) == 0) {
-        return Status::success();
+    if (::rename(temp_path.c_str(), target_path.c_str()) != 0) {
+        return Status::failure(ThermalErrorCode::PERSISTENCE_IO, "rename failed");
     }
-    return Status::failure(ThermalErrorCode::PERSISTENCE_IO, "rename failed");
+    // The new directory entry must reach the device as well.
+    const std::size_t slash = target_path.find_last_of('/');
+    const std::string directory =
+        slash == std::string::npos ? "." : target_path.substr(0, slash + 1);
+    const int handle = ::open(directory.c_str(), O_RDONLY);
+    const bool flushed = handle >= 0 && ::fsync(handle) == 0;
+    if (handle >= 0) {
+        ::close(handle);
+    }
+    return flushed ? Status::success()
+                   : Status::failure(ThermalErrorCode::PERSISTENCE_IO, "directory flush failed");
 #endif
 }
 
@@ -1200,10 +1223,15 @@ bool DurableStore::exists() const {
     ::MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), static_cast<int>(path_.size()), wide.data(),
                           size);
     const DWORD attributes = ::GetFileAttributesW(wide.c_str());
-    return attributes != INVALID_FILE_ATTRIBUTES &&
-           (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        // Only a file that is known to be absent counts as missing. Any other
+        // failure is left for load() to report.
+        const DWORD error = ::GetLastError();
+        return error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND;
+    }
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0;
 #else
-    return ::access(path_.c_str(), 0) == 0;
+    return ::access(path_.c_str(), F_OK) == 0 || errno != ENOENT;
 #endif
 }
 
@@ -1245,7 +1273,12 @@ Status DurableStore::save(const DurableState& state) {
         return Status(encoded.error());
     }
     const std::vector<std::uint8_t>& bytes = encoded.value();
-
+    // A container the loader would refuse must not replace one it accepts:
+    // the state would be lost at the next start.
+    if (auto readable = decode_durable_state(bytes, limits_); !readable.has_value()) {
+        return Status::failure(ThermalErrorCode::INVALID_ARGUMENT,
+                               "durable state could not be read back: " + readable.error().detail);
+    }
     // One save at a time per destination path.
     std::mutex& gate = save_gate_for(path_);
     std::lock_guard<std::mutex> save_lock(gate);
@@ -1262,8 +1295,7 @@ Status DurableStore::save(const DurableState& state) {
     };
     const std::wstring wide_temp = to_wide(temp_path);
 
-    HANDLE file = ::CreateFileW(wide_temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE file = open_patiently(wide_temp, GENERIC_WRITE, 0, CREATE_ALWAYS);
     if (file == INVALID_HANDLE_VALUE) {
         return Status::failure(ThermalErrorCode::PERSISTENCE_IO,
                                "cannot create the temporary durable file");
@@ -1304,7 +1336,7 @@ Status DurableStore::save(const DurableState& state) {
         return Status::failure(ThermalErrorCode::PERSISTENCE_IO, "cannot create temporary file");
     }
     const std::size_t written = std::fwrite(bytes.data(), 1, bytes.size(), file);
-    if (written != bytes.size() || std::fflush(file) != 0) {
+    if (written != bytes.size() || std::fflush(file) != 0 || ::fsync(::fileno(file)) != 0) {
         std::fclose(file);
         std::remove(temp_path.c_str());
         return Status::failure(ThermalErrorCode::PERSISTENCE_IO, "durable write failed");
@@ -1329,8 +1361,9 @@ Result<PersistenceLoadResult> DurableStore::load() const {
     std::wstring wide(static_cast<std::size_t>(size), L'\0');
     ::MultiByteToWideChar(CP_UTF8, 0, path_.c_str(), static_cast<int>(path_.size()), wide.data(),
                           size);
-    HANDLE file = ::CreateFileW(wide.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Sharing deletion lets a save replace the file while it is being read.
+    HANDLE file = open_patiently(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                 OPEN_EXISTING);
     if (file == INVALID_HANDLE_VALUE) {
         return ThermalError{ThermalErrorCode::PERSISTENCE_IO, "durable file is not readable"};
     }

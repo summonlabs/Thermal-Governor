@@ -28,6 +28,7 @@ set(THERMAL_GOVERNOR_TEST_SUITES
     test_recovery
     test_fencing
     test_restart
+    test_authority
     test_property
     test_adversarial
     test_concurrency

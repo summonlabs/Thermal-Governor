@@ -282,6 +282,7 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
                                 ThermalReasonCode::CAPABILITY_UNSUPPORTED});
         out.prohibited_intents = prohibited_intents_for(out.state, policy);
         out.reasons.canonicalise();
+        out.own_state = out.state;
         return out;
     }
 
@@ -300,6 +301,7 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
             {DeratingLevel::FULL_CAPABILITY, ThermalReasonCode::CAPABILITY_UNRESOLVED});
         out.prohibited_intents = prohibited_intents_for(out.state, policy);
         out.reasons.canonicalise();
+        out.own_state = out.state;
         return out;
     }
 
@@ -322,6 +324,7 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
         out.permitted_execution_class = ExecutionClass::BEST_EFFORT_THERMAL;
         out.rejected.push_back({DeratingLevel::FULL_CAPABILITY, ThermalReasonCode::EVIDENCE_MISSING});
         out.prohibited_intents = prohibited_intents_for(out.state, policy);
+        out.own_state = out.state;
         return out;
     }
 
@@ -336,6 +339,7 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
         out.rejected.push_back(
             {DeratingLevel::FULL_CAPABILITY, ThermalReasonCode::EVIDENCE_CONFLICT});
         out.prohibited_intents = prohibited_intents_for(out.state, policy);
+        out.own_state = out.state;
         return out;
     }
 
@@ -351,12 +355,13 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
                 ? ThermalReasonCode::EVIDENCE_STALE
                 : (input.freshness == FreshnessState::GENERATION_INVALIDATED
                        ? ThermalReasonCode::EVIDENCE_GENERATION_INVALIDATED
-                       : ThermalReasonCode::EVIDENCE_STALE);
+                       : ThermalReasonCode::EVIDENCE_MISSING);
         out.reasons.add(freshness_reason);
         out.permitted_concurrency = concurrency_ceiling(policy.concurrency, out.state);
         out.permitted_execution_class = ExecutionClass::BEST_EFFORT_THERMAL;
         out.rejected.push_back({DeratingLevel::FULL_CAPABILITY, freshness_reason});
         out.prohibited_intents = prohibited_intents_for(out.state, policy);
+        out.own_state = out.state;
         return out;
     }
 
@@ -395,6 +400,19 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
     TemperatureDelta raw = TemperatureDelta{0.0};
     out.state = next_thermal_state(input, out.recovery, raw, throttle, out.reasons);
     out.throttle_class = throttle;
+    out.own_state = out.state;
+    if (!input.coupled.empty() || is_restrictive(input.previous_state) !=
+                                      is_restrictive(input.previous_own_state)) {
+        EvaluationInput own = input;
+        own.coupled.clear();
+        own.previous_state = input.previous_own_state;
+        RecoveryAssessment own_recovery = out.recovery;
+        own_recovery.allowed = out.recovery.allowed_without_coupling;
+        TemperatureDelta own_raw = TemperatureDelta{0.0};
+        ThrottleClass own_throttle = ThrottleClass::THROTTLE_UNKNOWN;
+        ReasonCodeSet own_reasons;
+        out.own_state = next_thermal_state(own, own_recovery, own_raw, own_throttle, own_reasons);
+    }
 
     if (out.headroom.vendor_limit.has_value() &&
         out.headroom.governing_limit.value() == out.headroom.vendor_limit->value() &&
@@ -468,7 +486,10 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
 
     // Derating cannot expand authority. When a previous restriction exists
     // and recovery has not been authorised, the level may only tighten.
-    if (input.previous_derating != DeratingLevel::UNKNOWN &&
+    // An unresolved level carries no restriction of its own: fresh evidence
+    // replaces it.
+    if (restriction_rank(input.previous_derating) <=
+            restriction_rank(DeratingLevel::NO_SAFE_EXECUTION) &&
         !is_healthy_state(out.state) && out.state != ThermalState::REVALIDATION_REQUIRED &&
         !does_not_expand(out.derating, input.previous_derating)) {
         out.derating = most_restrictive(out.derating, input.previous_derating);
@@ -476,10 +497,19 @@ ThermalEvaluation evaluate_thermal(const EvaluationInput& input) {
     }
 
     out.permitted_concurrency = concurrency_ceiling(policy.concurrency, out.state);
+    if (out.derating == DeratingLevel::NO_SAFE_EXECUTION && out.state != ThermalState::CRITICAL) {
+        // The level is retained from a critical state whose recovery is not
+        // proven, so what it permitted then is all it permits now.
+        out.permitted_concurrency = policy.concurrency.critical;
+        if (policy.emergency.deny_all_execution) {
+            out.decision = ThermalDecision::DENY;
+            out.reasons.add(ThermalReasonCode::EMERGENCY_EXECUTION_DENIED);
+        }
+    }
     out.permitted_workload_intensity = out.permitted_concurrency.value() / 100.0;
     out.permitted_execution_class = workload_restricted ? workload_class
                                                         : ExecutionClass::UNRESTRICTED;
-    if (out.state == ThermalState::CRITICAL) {
+    if (out.derating == DeratingLevel::NO_SAFE_EXECUTION) {
         out.permitted_execution_class = ExecutionClass::BEST_EFFORT_THERMAL;
     }
 

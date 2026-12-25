@@ -130,9 +130,8 @@ public:
     /// Remove the authoritative file and any temporary sibling.
     [[nodiscard]] Status remove_all();
 
-    /// Windows-correct replacement of the authoritative file. Uses
-    /// ReplaceFileW semantics when available and falls back to a
-    /// same-volume MoveFileEx replace.
+    /// Atomic replacement of the authoritative file by one rename. On Windows
+    /// a file that another process holds open is waited for, up to a bound.
     [[nodiscard]] static Status atomic_replace(const std::string& temp_path,
                                                const std::string& target_path);
 

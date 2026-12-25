@@ -130,7 +130,7 @@ TG_CASE(concurrency, concurrent_publish_evaluate_snapshot_and_policy) {
             start_gate.arrive_and_wait();
             for (int step = 0; step < 200; ++step) {
                 const std::uint64_t device =
-                    static_cast<std::uint64_t>((worker + step) % kDeviceCount) + 1;
+                    static_cast<std::uint64_t>(worker + step) % kDeviceCount + 1;
                 auto evaluation = governor->evaluate_domain(
                     ThermalDomainId{StrongId<ThermalDomainIdTag>{device}});
                 if (!evaluation.has_value()) {
@@ -168,7 +168,7 @@ TG_CASE(concurrency, concurrent_publish_evaluate_snapshot_and_policy) {
             start_gate.arrive_and_wait();
             for (int step = 0; step < 60; ++step) {
                 const std::uint64_t device =
-                    static_cast<std::uint64_t>((worker + step) % kDeviceCount) + 1;
+                    static_cast<std::uint64_t>(worker + step) % kDeviceCount + 1;
                 auto explanation = governor->explain(
                     ThermalDomainId{StrongId<ThermalDomainIdTag>{device}});
                 if (!explanation.has_value()) {

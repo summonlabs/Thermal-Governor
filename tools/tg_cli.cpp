@@ -123,26 +123,26 @@ int main(int argc, char** argv) {
         return 1;
     }
     (void)send_end(socket);
-
-    if (request.verb == "shutdown") {
+    std::vector<Frame> frames;
+    status = read_group(socket, frames);
+    if (!status.ok() && request.verb == "shutdown" && frames.empty()) {
         // The coordinator closes the connection as it stops; that is the
         // expected outcome of a shutdown request, not a transport failure.
         std::printf("shutdown requested\n");
         return 0;
     }
-
-    std::vector<Frame> frames;
-    status = read_group(socket, frames);
     if (!status.ok()) {
         std::fprintf(stderr, "receive failed: %s\n", status.error().render().c_str());
         return 1;
     }
 
     int exit_code = 0;
+    bool answered = false;
     for (const auto& frame : frames) {
         if (frame.kind != MessageKind::QUERY_RESPONSE) {
             continue;
         }
+        answered = true;
         auto response = wire::decode_response(frame.payload.data(), frame.payload.size());
         if (!response.has_value()) {
             std::fprintf(stderr, "malformed response\n");
@@ -160,6 +160,12 @@ int main(int argc, char** argv) {
             std::fputc('\n', stdout);
         }
     }
-    std::fflush(stdout);
+    if (!answered) {
+        std::fprintf(stderr, "the coordinator did not answer the command\n");
+        return 1;
+    }
+    if (std::fflush(stdout) != 0 || std::ferror(stdout) != 0) {
+        return 1;
+    }
     return exit_code;
 }

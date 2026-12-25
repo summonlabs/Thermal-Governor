@@ -61,7 +61,9 @@ struct DeviceSnapshot {
     DeviceId device{};
     DeviceGeneration generation{};
     NodeId node{};
+    NodeGeneration node_generation{};
     RackId rack{};
+    RackGeneration rack_generation{};
     Label label;
 
     std::optional<ThermalEvidence> evidence;

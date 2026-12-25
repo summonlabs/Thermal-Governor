@@ -91,6 +91,9 @@ struct RecoveryInput {
 /// The full, auditable outcome of a recovery assessment.
 struct RecoveryAssessment {
     bool allowed = false;
+    /// Every requirement but that of the coupled domains is met: the domain is
+    /// itself recovery-eligible.
+    bool allowed_without_coupling = false;
 
     DegreesCelsius recovery_threshold{};
     TemperatureDelta recovery_margin{};
